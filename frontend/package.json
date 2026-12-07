@@ -57,7 +57,7 @@
     "jest-environment-jsdom": "^30.5.2",
     "jest-jasmine2": "^30.5.2",
     "jest-preset-angular": "^17.0.3",
-    "puppeteer": "^25.16.0",
+    "puppeteer": "^26.0.0",
     "rollup": "^4.67.2",
     "ts-jest": "^29.4.15",
     "ts-node": "^10.9.2",
