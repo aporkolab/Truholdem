@@ -55,7 +55,14 @@
   "overrides": {
     "shell-quote": "1.11.0",
     "@istanbuljs/load-nyc-config": {
-      "js-yaml": "4.3.2"
-    }
+      "js-yaml": "^4.3.3"
+    },
+    "glob@>=9": "^15.0.14",
+    "minimatch@>=7": "^11.0.33",
+    "parse5@>=7": "^8.1.1",
+    "semver@7": "^7.8.6",
+    "vite@8": "^8.3.7",
+    "ws@8": "^8.23.4",
+    "test-exclude": "^8.0.0"
   }
 }
