@@ -52,7 +52,7 @@
     "cypress": "^16.2.1",
     "cypress-real-events": "^1.15.1",
     "eslint": "^10.14.0",
-    "jasmine-core": "~7.0.2",
+    "jasmine-core": "~7.1.0",
     "jest": "^30.5.2",
     "jest-environment-jsdom": "^30.5.2",
     "jest-jasmine2": "^30.5.2",
