@@ -7,145 +7,61 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
+import org.slf4j.event.Level;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
-import org.springframework.web.util.ContentCachingRequestWrapper;
-import org.springframework.web.util.ContentCachingResponseWrapper;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.time.Duration;
-import java.time.Instant;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
+/**
+ * Logs every request with a correlation id. The id comes from the {@code X-Correlation-ID} header
+ * or is generated, appears in every log line of the request and goes back in the response.
+ */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class RequestLoggingFilter extends OncePerRequestFilter {
 
-    private static final Logger logger = LoggerFactory.getLogger(RequestLoggingFilter.class);
-    private static final Logger auditLogger = LoggerFactory.getLogger("AUDIT");
+    public static final String CORRELATION_ID_HEADER = "X-Correlation-ID";
+    public static final String CORRELATION_ID_KEY = "correlationId";
 
-    private static final int MAX_PAYLOAD_LENGTH = 1000;
-
-    private static final int MAX_CACHE_SIZE = 50 * 1024 * 1024;
+    private static final Logger log = LoggerFactory.getLogger(RequestLoggingFilter.class);
+    /** Anything else could forge log lines. */
+    private static final Pattern ACCEPTED_ID = Pattern.compile("[A-Za-z0-9._-]{1,64}");
+    private static final long SLOW_REQUEST_MS = 1000;
 
     @Override
-    protected void doFilterInternal(HttpServletRequest request,
-                                    HttpServletResponse response,
-                                    FilterChain filterChain) throws ServletException, IOException {
+    protected boolean shouldNotFilter(HttpServletRequest request) {
+        return request.getServletPath().startsWith("/actuator");
+    }
 
-        if (isActuatorEndpoint(request)) {
-            filterChain.doFilter(request, response);
-            return;
-        }
-
-        String correlationId = getOrCreateCorrelationId(request);
-        MDC.put("correlationId", correlationId);
-        MDC.put("requestUri", request.getRequestURI());
-        MDC.put("requestMethod", request.getMethod());
-
-        
-        ContentCachingRequestWrapper requestWrapper = new ContentCachingRequestWrapper(request, MAX_CACHE_SIZE);
-        ContentCachingResponseWrapper responseWrapper = new ContentCachingResponseWrapper(response);
-
-        Instant startTime = Instant.now();
-
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
+            throws ServletException, IOException {
+        String correlationId = correlationId(request);
+        long start = System.nanoTime();
+        MDC.put(CORRELATION_ID_KEY, correlationId);
+        response.setHeader(CORRELATION_ID_HEADER, correlationId);
         try {
-            filterChain.doFilter(requestWrapper, responseWrapper);
+            chain.doFilter(request, response);
         } finally {
-            long durationMs = Duration.between(startTime, Instant.now()).toMillis();
-
-            logRequest(requestWrapper, responseWrapper, durationMs, correlationId);
-
-            responseWrapper.copyBodyToResponse();
-
-            MDC.clear();
+            long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            // Neither the query string nor the body: both can hold personal data
+            log.atLevel(durationMs > SLOW_REQUEST_MS ? Level.WARN : Level.INFO)
+                    .log("{} {} -> {} in {} ms",
+                            request.getMethod(), request.getRequestURI(), response.getStatus(), durationMs);
+            MDC.remove(CORRELATION_ID_KEY);
         }
     }
 
-    private void logRequest(ContentCachingRequestWrapper request,
-                            ContentCachingResponseWrapper response,
-                            long durationMs,
-                            String correlationId) {
-
-        String method = request.getMethod();
-        String uri = request.getRequestURI();
-        String queryString = request.getQueryString();
-        int status = response.getStatus();
-        String clientIp = getClientIp(request);
-
-        logger.info("HTTP {} {} - {} - {}ms [correlationId={}]",
-                method,
-                queryString != null ? uri + "?" + queryString : uri,
-                status,
-                durationMs,
-                correlationId);
-
-        if (isGameAction(uri)) {
-            String requestBody = getRequestBody(request);
-            auditLogger.info("GAME_ACTION: {} {} - status={} - duration={}ms - ip={} - correlationId={} - body={}",
-                    method, uri, status, durationMs, clientIp, correlationId,
-                    truncate(requestBody, MAX_PAYLOAD_LENGTH));
-        }
-
-        if (durationMs > 1000) {
-            logger.warn("Slow request detected: {} {} took {}ms", method, uri, durationMs);
-        }
-
-        if (status >= 400) {
-            String responseBody = getResponseBody(response);
-            logger.warn("Request failed: {} {} - {} - body: {}",
-                    method, uri, status, truncate(responseBody, MAX_PAYLOAD_LENGTH));
-        }
-    }
-
-    private String getOrCreateCorrelationId(HttpServletRequest request) {
-        String correlationId = request.getHeader("X-Correlation-ID");
-        if (correlationId == null || correlationId.isBlank()) {
-            correlationId = UUID.randomUUID().toString().substring(0, 8);
-        }
-        return correlationId;
-    }
-
-    private String getClientIp(HttpServletRequest request) {
-        String xForwardedFor = request.getHeader("X-Forwarded-For");
-        if (xForwardedFor != null && !xForwardedFor.isBlank()) {
-            return xForwardedFor.split(",")[0].trim();
-        }
-        return request.getRemoteAddr();
-    }
-
-    private boolean isActuatorEndpoint(HttpServletRequest request) {
-        String uri = request.getRequestURI();
-        return uri.startsWith("/actuator") || uri.startsWith("/api/actuator");
-    }
-
-    private boolean isGameAction(String uri) {
-        return uri.contains("/poker/game") &&
-                (uri.contains("/action") || uri.contains("/start") || uri.contains("/new-hand"));
-    }
-
-    private String getRequestBody(ContentCachingRequestWrapper request) {
-        byte[] content = request.getContentAsByteArray();
-        if (content.length > 0) {
-            return new String(content, StandardCharsets.UTF_8);
-        }
-        return "";
-    }
-
-    private String getResponseBody(ContentCachingResponseWrapper response) {
-        byte[] content = response.getContentAsByteArray();
-        if (content.length > 0) {
-            return new String(content, StandardCharsets.UTF_8);
-        }
-        return "";
-    }
-
-    private String truncate(String text, int maxLength) {
-        if (text == null) return "";
-        if (text.length() <= maxLength) return text;
-        return text.substring(0, maxLength) + "...[truncated]";
+    private static String correlationId(HttpServletRequest request) {
+        String received = request.getHeader(CORRELATION_ID_HEADER);
+        return received != null && ACCEPTED_ID.matcher(received).matches()
+                ? received
+                : UUID.randomUUID().toString();
     }
 }
