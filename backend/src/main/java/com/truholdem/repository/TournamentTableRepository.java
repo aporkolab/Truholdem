@@ -14,6 +14,8 @@ import java.util.UUID;
 public interface TournamentTableRepository extends JpaRepository<TournamentTable, UUID> {
 
     List<TournamentTable> findByTournamentId(UUID tournamentId);
+
+    Optional<TournamentTable> findByIdAndTournamentId(UUID id, UUID tournamentId);
     
     @Query("SELECT t FROM TournamentTable t WHERE t.tournament.id = :tournamentId AND t.isActive = true ORDER BY t.tableNumber ASC")
     List<TournamentTable> findActiveTablesByTournament(@Param("tournamentId") UUID tournamentId);

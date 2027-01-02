@@ -25,12 +25,12 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.stream.Collectors;
-
+import java.util.stream.IntStream;
 
 @Entity
 @Table(name = "tournaments", indexes = {
@@ -41,17 +41,18 @@ import java.util.stream.Collectors;
 public class Tournament {
 
     private static final int MAX_PLAYERS_PER_TABLE = 9;
-    private static final int MIN_PLAYERS_TO_START = 2;
 
     @Id
     @GeneratedValue(strategy = GenerationType.UUID)
     private UUID id;
-    
+
     @Version
     private Long version;
 
     @Column(nullable = false)
     private String name;
+
+    private UUID organizerId;
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)
@@ -72,13 +73,11 @@ public class Tournament {
     @OrderBy("registeredAt ASC")
     private List<TournamentRegistration> registrations = new ArrayList<>();
 
-    
     private int startingChips = 1500;
     private int minPlayers = 2;
     private int maxPlayers = 9;
     private int currentLevel = 1;
 
-    
     private int buyIn = 100;
     private int rebuyAmount = 0;
     private int rebuyDeadlineLevel = 0;
@@ -95,16 +94,15 @@ public class Tournament {
     @Column(name = "percentage")
     private List<Integer> payoutStructure = new ArrayList<>();
 
-    
     private Instant levelStartTime;
-    
+    private Instant pausedAt;
+
     @Column(nullable = false, updatable = false)
     private Instant createdAt;
-    
+
     private Instant startTime;
     private Instant endTime;
 
-    
     protected Tournament() {
         this.createdAt = Instant.now();
         this.blindStructure = BlindStructure.standard();
@@ -117,7 +115,7 @@ public class Tournament {
         this.tournamentType = Objects.requireNonNull(type, "Tournament type cannot be null");
         configureForType(type);
     }
-    
+
     
     public static TournamentBuilder builder(String name) {
         return new TournamentBuilder(name);
@@ -126,52 +124,47 @@ public class Tournament {
     private void configureForType(TournamentType type) {
         switch (type) {
             case REBUY -> {
-                this.rebuyAmount = buyIn;
                 this.rebuyDeadlineLevel = 6;
                 this.maxRebuys = 3;
-                this.addOnAmount = buyIn * 2;
-            }
-            case BOUNTY -> {
-                this.bountyAmount = buyIn / 2;
             }
             case SIT_AND_GO -> {
                 this.maxPlayers = 9;
                 this.blindStructure = BlindStructure.turbo();
             }
-            case MULTI_TABLE -> {
-                this.maxPlayers = 100;
-                this.blindStructure = BlindStructure.standard();
+            case MULTI_TABLE -> this.maxPlayers = 100;
+            case FREEZEOUT, BOUNTY -> {
+                // as the field defaults
             }
-            default -> {
-                
-            }
+        }
+        setPricesForType();
+    }
+
+    private void setPricesForType() {
+        if (tournamentType == TournamentType.REBUY) {
+            this.rebuyAmount = buyIn;
+            this.addOnAmount = buyIn * 2;
+        } else if (tournamentType == TournamentType.BOUNTY) {
+            this.bountyAmount = buyIn / 2;
         }
     }
 
     private void initializeDefaultPayoutStructure() {
-        
+
         this.payoutStructure = new ArrayList<>(List.of(50, 30, 20));
     }
 
-    
-
-    
     public void start() {
         validateCanStart();
-        
+
         this.status = TournamentStatus.RUNNING;
         this.startTime = Instant.now();
-        this.levelStartTime = Instant.now();
+        this.levelStartTime = startTime;
         this.currentLevel = 1;
-        
-        
-        registrations.forEach(reg -> {
-            reg.setChips(startingChips);
-            reg.startPlaying();
+        registrations.forEach(registration -> {
+            registration.setChips(startingChips);
+            registration.startPlaying();
         });
-        
-        
-        createInitialTables();
+        seatPlayersRandomly();
     }
 
     private void validateCanStart() {
@@ -185,192 +178,204 @@ public class Tournament {
         }
     }
 
-    private void createInitialTables() {
-        tables.clear();
-        
-        List<TournamentRegistration> activeRegs = getActiveRegistrations();
-        int playerCount = activeRegs.size();
-        int tableCount = (int) Math.ceil((double) playerCount / MAX_PLAYERS_PER_TABLE);
-        
-        
+    private void seatPlayersRandomly() {
+        List<TournamentRegistration> players = new ArrayList<>(registrations);
+        Collections.shuffle(players);
+
+        int tableCount = Math.ceilDiv(players.size(), MAX_PLAYERS_PER_TABLE);
         for (int i = 0; i < tableCount; i++) {
-            TournamentTable table = new TournamentTable(this, i + 1);
-            tables.add(table);
+            tables.add(new TournamentTable(this, i + 1));
         }
-        
-        
-        for (int i = 0; i < activeRegs.size(); i++) {
-            TournamentTable table = tables.get(i % tableCount);
-            table.seatPlayer(activeRegs.get(i).getPlayerId());
+        for (int i = 0; i < players.size(); i++) {
+            tables.get(i % tableCount).seatPlayer(players.get(i).getPlayerId());
         }
     }
 
-    
     public void advanceLevel() {
         if (!status.isPlayable()) {
             throw new IllegalStateException("Tournament not in playable state");
         }
-        
         this.currentLevel++;
         this.levelStartTime = Instant.now();
-        
-        
-        if (tournamentType == TournamentType.REBUY && currentLevel > rebuyDeadlineLevel) {
-            
-        }
     }
 
-    
     public BlindLevel getCurrentBlindLevel() {
         return blindStructure.getLevelAt(currentLevel);
     }
 
-    
     public boolean shouldAdvanceLevel() {
-        if (levelStartTime == null) return false;
-        
-        Duration elapsed = Duration.between(levelStartTime, Instant.now());
-        return elapsed.toMinutes() >= blindStructure.getLevelDurationMinutes();
+        return status.isPlayable()
+                && blindStructure.hasMoreLevels(currentLevel)
+                && getTimeToNextLevel().isZero();
     }
 
-    
+    /** Zero before the start and after the end. The clock stands still during a break. */
+    public Duration getTimeToNextLevel() {
+        if (levelStartTime == null || status.isTerminal()) {
+            return Duration.ZERO;
+        }
+        Instant now = pausedAt == null ? Instant.now() : pausedAt;
+        Duration remaining = Duration.ofMinutes(blindStructure.getLevelDurationMinutes())
+                .minus(Duration.between(levelStartTime, now));
+        return remaining.isNegative() ? Duration.ZERO : remaining;
+    }
 
-    
-    public void eliminatePlayer(UUID playerId) {
-        TournamentRegistration reg = findRegistration(playerId)
+    public void pause() {
+        if (!status.isPlayable()) {
+            throw new IllegalStateException("Tournament is not in a playable state");
+        }
+        this.status = TournamentStatus.PAUSED;
+        this.pausedAt = Instant.now();
+    }
+
+    public void resume() {
+        if (status != TournamentStatus.PAUSED) {
+            throw new IllegalStateException("Tournament is not paused");
+        }
+        if (pausedAt != null) {
+            this.levelStartTime = levelStartTime.plus(Duration.between(pausedAt, Instant.now()));
+            this.pausedAt = null;
+        }
+        this.status = getPlayingStatus();
+    }
+
+    private TournamentStatus getPlayingStatus() {
+        if (getPlayersRemaining() == 2) {
+            return TournamentStatus.HEADS_UP;
+        }
+        boolean finalTable = getActiveTables().stream().anyMatch(TournamentTable::isFinalTable);
+        return finalTable ? TournamentStatus.FINAL_TABLE : TournamentStatus.RUNNING;
+    }
+
+    /**
+     * Takes a player out and ends the tournament if only one is left. Call {@link #rebalanceTables()} next.
+     */
+    public TournamentRegistration eliminatePlayer(UUID playerId) {
+        TournamentRegistration eliminated = findRegistration(playerId)
             .orElseThrow(() -> new IllegalArgumentException("Player not found: " + playerId));
-        
-        if (!reg.isActive()) {
+        if (eliminated.getStatus().isTerminal()) {
             throw new IllegalStateException("Player already eliminated");
         }
-        
-        int position = getPlayersRemaining();
-        int prize = calculatePrizeForPosition(position);
-        
-        reg.eliminate(position, prize);
-        
-        
-        tables.stream()
-              .filter(t -> t.hasPlayer(playerId))
-              .findFirst()
-              .ifPresent(t -> t.removePlayer(playerId));
-        
-        
-        updateTournamentStatus();
+
+        List<TournamentRegistration> stillIn = registrations.stream()
+                .filter(registration -> registration != eliminated && !registration.getStatus().isTerminal())
+                .toList();
+        int position = stillIn.size() + 1;
+        eliminated.eliminate(position, calculatePrizeForPosition(position));
+        tables.forEach(table -> table.removePlayer(playerId));
+
+        if (stillIn.size() == 1) {
+            completeWithWinner(stillIn.getFirst());
+        } else {
+            this.status = getPlayingStatus();
+        }
+        return eliminated;
     }
 
-    
     public void recordBounty(UUID eliminatorId, UUID eliminatedId) {
         if (tournamentType != TournamentType.BOUNTY) {
             return;
         }
-        
+
         TournamentRegistration eliminator = findRegistration(eliminatorId)
             .orElseThrow(() -> new IllegalArgumentException("Eliminator not found"));
         TournamentRegistration eliminated = findRegistration(eliminatedId)
             .orElseThrow(() -> new IllegalArgumentException("Eliminated player not found"));
-        
+
         eliminator.collectBounty(eliminated.getBountyValue());
     }
 
-    private void updateTournamentStatus() {
-        int remaining = getPlayersRemaining();
-        
-        if (remaining == 1) {
-            
-            completeWithWinner();
-        } else if (remaining == 2) {
-            this.status = TournamentStatus.HEADS_UP;
-        } else if (remaining <= MAX_PLAYERS_PER_TABLE && tables.size() > 1) {
-            consolidateToFinalTable();
-        }
-    }
+    private void completeWithWinner(TournamentRegistration winner) {
+        // Nobody can win the bounty on the winner's head, so the winner keeps it
+        winner.finish(1, calculatePrizeForPosition(1) + winner.getBountyValue());
+        getActiveTables().forEach(TournamentTable::close);
 
-    private void consolidateToFinalTable() {
-        
-        tables.forEach(TournamentTable::close);
-        
-        
-        TournamentTable finalTable = TournamentTable.createFinalTable(this);
-        
-        
-        getActiveRegistrations().forEach(reg -> 
-            finalTable.seatPlayer(reg.getPlayerId()));
-        
-        tables.add(finalTable);
-        this.status = TournamentStatus.FINAL_TABLE;
-    }
-
-    private void completeWithWinner() {
-        TournamentRegistration winner = getActiveRegistrations().stream()
-            .findFirst()
-            .orElseThrow();
-        
-        int firstPrize = calculatePrizeForPosition(1);
-        winner.finish(1, firstPrize);
-        
         this.status = TournamentStatus.COMPLETED;
         this.endTime = Instant.now();
     }
 
-    
+    /**
+     * Closes the tables that are no longer needed and spreads the players evenly over the others. The last
+     * one left is the final table.
+     */
+    public TableChanges rebalanceTables() {
+        List<TableChanges.Move> moves = new ArrayList<>();
+        List<UUID> closedTableIds = new ArrayList<>();
 
-    
-    public void rebalanceTables() {
-        List<TournamentTable> activeTables = getActiveTables();
-        
-        if (activeTables.size() <= 1) {
-            return;
-        }
-        
-        
-        activeTables.sort(Comparator.comparingInt(TournamentTable::getPlayerCount));
-        
-        while (shouldRebalance(activeTables)) {
-            TournamentTable smallest = activeTables.get(0);
-            TournamentTable largest = activeTables.get(activeTables.size() - 1);
-            
-            if (largest.getPlayerCount() - smallest.getPlayerCount() <= 1) {
-                break;
+        LinkedList<TournamentTable> open = new LinkedList<>(getActiveTables());
+        int seated = open.stream().mapToInt(TournamentTable::getPlayerCount).sum();
+        int needed = Math.max(1, Math.ceilDiv(seated, MAX_PLAYERS_PER_TABLE));
+        while (open.size() > needed) {
+            sortByPlayers(open);
+            TournamentTable closed = open.removeFirst();
+            for (UUID playerId : List.copyOf(closed.getPlayerIds())) {
+                sortByPlayers(open);
+                moves.add(move(playerId, closed, open.getFirst()));
             }
-            
-            
-            UUID playerToMove = largest.getPlayerIds().get(largest.getPlayerCount() - 1);
-            largest.removePlayer(playerToMove);
-            smallest.seatPlayer(playerToMove);
-            
-            
-            activeTables.sort(Comparator.comparingInt(TournamentTable::getPlayerCount));
+            closed.close();
+            closedTableIds.add(closed.getId());
         }
-        
-        
-        tables.stream()
-              .filter(t -> t.isActive() && t.getPlayerCount() == 0)
-              .forEach(TournamentTable::close);
+
+        sortByPlayers(open);
+        while (!open.isEmpty() && open.getLast().getPlayerCount() - open.getFirst().getPlayerCount() > 1) {
+            moves.add(move(open.getLast().getPlayerIds().getLast(), open.getLast(), open.getFirst()));
+            sortByPlayers(open);
+        }
+
+        boolean finalTableFormed = !closedTableIds.isEmpty() && open.size() == 1;
+        if (finalTableFormed) {
+            open.getFirst().setFinalTable(true);
+            this.status = getPlayingStatus();
+        }
+        return new TableChanges(moves, closedTableIds, finalTableFormed);
     }
 
-    private boolean shouldRebalance(List<TournamentTable> activeTables) {
-        if (activeTables.size() <= 1) return false;
-        
-        int min = activeTables.get(0).getPlayerCount();
-        int max = activeTables.get(activeTables.size() - 1).getPlayerCount();
-        
-        return max - min > 1;
+    private static void sortByPlayers(List<TournamentTable> tables) {
+        tables.sort(Comparator.comparingInt(TournamentTable::getPlayerCount));
     }
 
-    
+    private static TableChanges.Move move(UUID playerId, TournamentTable from, TournamentTable to) {
+        from.removePlayer(playerId);
+        to.seatPlayer(playerId);
+        return new TableChanges.Move(playerId, from.getId(), to.getId());
+    }
 
-    
+    /** What {@link #rebalanceTables()} did. */
+    public record TableChanges(List<Move> moves, List<UUID> closedTableIds, boolean finalTableFormed) {
+
+        public record Move(UUID playerId, UUID fromTableId, UUID toTableId) {
+        }
+
+        public boolean isEmpty() {
+            return moves.isEmpty() && closedTableIds.isEmpty();
+        }
+    }
+
     public TournamentRegistration registerPlayer(UUID playerId, String playerName) {
         validateCanRegister();
-        
+
         if (isPlayerRegistered(playerId)) {
             throw new IllegalStateException("Player already registered");
         }
-        
+        if (registrations.stream().anyMatch(other -> other.getPlayerName().equalsIgnoreCase(playerName))) {
+            throw new IllegalStateException("The name " + playerName + " is already taken in this tournament");
+        }
+
         TournamentRegistration registration = new TournamentRegistration(this, playerId, playerName);
         registrations.add(registration);
-        
+
+        return registration;
+    }
+
+    /** Gives the player another starting stack. */
+    public TournamentRegistration rebuy(UUID playerId) {
+        if (!status.isPlayable()) {
+            throw new IllegalStateException("Tournament is not in a playable state");
+        }
+        TournamentRegistration registration = findRegistration(playerId)
+            .orElseThrow(() -> new IllegalArgumentException("Player not found: " + playerId));
+        registration.rebuy(startingChips);
+        this.status = getPlayingStatus();
         return registration;
     }
 
@@ -383,29 +388,19 @@ public class Tournament {
         }
     }
 
-    
     public boolean unregisterPlayer(UUID playerId) {
         if (status != TournamentStatus.REGISTERING) {
             throw new IllegalStateException("Can only unregister during REGISTERING status");
         }
-        
+
         return registrations.removeIf(r -> r.getPlayerId().equals(playerId));
     }
 
-    
-
-    
     public int getPrizePool() {
-        int basePrizePool = buyIn * registrations.size();
-        int rebuyPrizePool = rebuyAmount * getTotalRebuys();
-        int addOnPrizePool = addOnAmount * getTotalAddOns();
-        
-        
-        if (tournamentType == TournamentType.BOUNTY) {
-            return basePrizePool + rebuyPrizePool + addOnPrizePool - getTotalBountyPool();
-        }
-        
-        return basePrizePool + rebuyPrizePool + addOnPrizePool;
+        int prizePool = buyIn * registrations.size()
+                + rebuyAmount * getTotalRebuys()
+                + addOnAmount * getTotalAddOns();
+        return tournamentType == TournamentType.BOUNTY ? prizePool - getTotalBountyPool() : prizePool;
     }
 
     private int getTotalBountyPool() {
@@ -424,24 +419,36 @@ public class Tournament {
                            .sum();
     }
 
-    
+    /**
+     * The winner gets what the others leave: that includes the rounding differences and the shares of the
+     * places that nobody takes because too few players took part.
+     */
     public int calculatePrizeForPosition(int position) {
-        if (position < 1 || position > payoutStructure.size()) {
+        int paidPositions = Math.min(payoutStructure.size(), registrations.size());
+        if (position < 1 || position > paidPositions) {
             return 0;
         }
-        
-        int prizePool = getPrizePool();
-        int percentage = payoutStructure.get(position - 1);
-        
-        return (prizePool * percentage) / 100;
+        if (position > 1) {
+            return getShareOfPosition(position);
+        }
+        return getPrizePool() - IntStream.rangeClosed(2, paidPositions).map(this::getShareOfPosition).sum();
     }
 
-    
+    private int getShareOfPosition(int position) {
+        return Math.toIntExact((long) getPrizePool() * payoutStructure.get(position - 1) / 100);
+    }
+
     public int getPaidPositions() {
         return payoutStructure.size();
     }
 
-    
+    /** From the start to the end, or until now. */
+    public Duration getDuration() {
+        if (startTime == null) {
+            return Duration.ZERO;
+        }
+        return Duration.between(startTime, endTime == null ? Instant.now() : endTime);
+    }
 
     public int getPlayersRemaining() {
         return (int) registrations.stream()
@@ -452,13 +459,13 @@ public class Tournament {
     public List<TournamentRegistration> getActiveRegistrations() {
         return registrations.stream()
                            .filter(TournamentRegistration::isActive)
-                           .collect(Collectors.toList());
+                           .toList();
     }
 
     public List<TournamentTable> getActiveTables() {
         return tables.stream()
                      .filter(TournamentTable::isActive)
-                     .collect(Collectors.toList());
+                     .toList();
     }
 
     public Optional<TournamentRegistration> findRegistration(UUID playerId) {
@@ -482,27 +489,24 @@ public class Tournament {
                registrations.size() < maxPlayers;
     }
 
-    
     public Optional<TournamentRegistration> getChipLeader() {
         return getActiveRegistrations().stream()
                                        .max(Comparator.comparingInt(TournamentRegistration::getCurrentChips));
     }
 
-    
     public int getAverageStack() {
         List<TournamentRegistration> active = getActiveRegistrations();
         if (active.isEmpty()) return 0;
-        
+
         int totalChips = active.stream()
                                .mapToInt(TournamentRegistration::getCurrentChips)
                                .sum();
         return totalChips / active.size();
     }
 
-    
-
     public UUID getId() { return id; }
     public String getName() { return name; }
+    public UUID getOrganizerId() { return organizerId; }
     public TournamentType getTournamentType() { return tournamentType; }
     public TournamentStatus getStatus() { return status; }
     public BlindStructure getBlindStructure() { return blindStructure; }
@@ -520,40 +524,22 @@ public class Tournament {
     public int getBountyAmount() { return bountyAmount; }
     public List<Integer> getPayoutStructure() { return Collections.unmodifiableList(payoutStructure); }
     public Instant getLevelStartTime() { return levelStartTime; }
+    public Instant getPausedAt() { return pausedAt; }
     public Instant getCreatedAt() { return createdAt; }
     public Instant getStartTime() { return startTime; }
     public Instant getEndTime() { return endTime; }
     public Long getVersion() { return version; }
 
-    
-
-    protected void setName(String name) { this.name = name; }
-    protected void setTournamentType(TournamentType type) { this.tournamentType = type; }
-    protected void setBlindStructure(BlindStructure structure) { this.blindStructure = structure; }
-    protected void setStartingChips(int chips) { this.startingChips = chips; }
-    protected void setMinPlayers(int min) { this.minPlayers = min; }
-    protected void setMaxPlayers(int max) { this.maxPlayers = max; }
-    protected void setBuyIn(int buyIn) { this.buyIn = buyIn; }
-    protected void setRebuyAmount(int amount) { this.rebuyAmount = amount; }
-    protected void setRebuyDeadlineLevel(int level) { this.rebuyDeadlineLevel = level; }
-    protected void setMaxRebuys(int max) { this.maxRebuys = max; }
-    protected void setAddOnAmount(int amount) { this.addOnAmount = amount; }
-    protected void setBountyAmount(int amount) { this.bountyAmount = amount; }
-    protected void setPayoutStructure(List<Integer> structure) { 
-        this.payoutStructure = new ArrayList<>(structure); 
-    }
-
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;
         if (o == null || getClass() != o.getClass()) return false;
-        Tournament that = (Tournament) o;
-        return Objects.equals(id, that.id);
+        return id != null && id.equals(((Tournament) o).id);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(id);
+        return Tournament.class.hashCode();
     }
 
     @Override
@@ -562,67 +548,84 @@ public class Tournament {
                              id, name, tournamentType, status, registrations.size(), maxPlayers);
     }
 
-    
-
     public static class TournamentBuilder {
         private final Tournament tournament;
+        private Integer rebuyAmount;
+        private Integer addOnAmount;
+        private Integer bountyAmount;
 
         private TournamentBuilder(String name) {
             this.tournament = new Tournament();
-            this.tournament.setName(name);
+            this.tournament.name = Objects.requireNonNull(name, "Tournament name is required");
         }
 
+        /** Also sets the usual size and blinds of this type, so call it before the methods that change them. */
         public TournamentBuilder type(TournamentType type) {
-            tournament.setTournamentType(type);
+            tournament.tournamentType = type;
             tournament.configureForType(type);
             return this;
         }
 
+        public TournamentBuilder organizer(UUID userId) {
+            tournament.organizerId = userId;
+            return this;
+        }
+
         public TournamentBuilder blindStructure(BlindStructure structure) {
-            tournament.setBlindStructure(structure);
+            tournament.blindStructure = structure;
             return this;
         }
 
         public TournamentBuilder startingChips(int chips) {
-            tournament.setStartingChips(chips);
+            tournament.startingChips = chips;
             return this;
         }
 
         public TournamentBuilder players(int min, int max) {
-            tournament.setMinPlayers(min);
-            tournament.setMaxPlayers(max);
+            tournament.minPlayers = min;
+            tournament.maxPlayers = max;
             return this;
         }
 
         public TournamentBuilder buyIn(int amount) {
-            tournament.setBuyIn(amount);
+            tournament.buyIn = amount;
             return this;
         }
 
         public TournamentBuilder rebuy(int amount, int deadlineLevel, int maxRebuys) {
-            tournament.setRebuyAmount(amount);
-            tournament.setRebuyDeadlineLevel(deadlineLevel);
-            tournament.setMaxRebuys(maxRebuys);
+            this.rebuyAmount = amount;
+            tournament.rebuyDeadlineLevel = deadlineLevel;
+            tournament.maxRebuys = maxRebuys;
             return this;
         }
 
         public TournamentBuilder addOn(int amount) {
-            tournament.setAddOnAmount(amount);
+            this.addOnAmount = amount;
             return this;
         }
 
         public TournamentBuilder bounty(int amount) {
-            tournament.setBountyAmount(amount);
+            this.bountyAmount = amount;
             return this;
         }
 
         public TournamentBuilder payoutStructure(List<Integer> percentages) {
-            tournament.setPayoutStructure(percentages);
+            tournament.payoutStructure = new ArrayList<>(percentages);
             return this;
         }
 
         public Tournament build() {
-            Objects.requireNonNull(tournament.name, "Tournament name is required");
+            // The prices that were not given depend on the buy-in, which is only known now
+            tournament.setPricesForType();
+            if (rebuyAmount != null) {
+                tournament.rebuyAmount = rebuyAmount;
+            }
+            if (addOnAmount != null) {
+                tournament.addOnAmount = addOnAmount;
+            }
+            if (bountyAmount != null) {
+                tournament.bountyAmount = bountyAmount;
+            }
             return tournament;
         }
     }

@@ -84,12 +84,6 @@ public class TournamentTable {
     }
     
     
-    public static TournamentTable createFinalTable(Tournament tournament) {
-        TournamentTable table = new TournamentTable(tournament, 1);
-        table.isFinalTable = true;
-        return table;
-    }
-    
     
     
     
@@ -210,11 +204,8 @@ public class TournamentTable {
     
     
     
-    protected void setTournament(Tournament tournament) {
-        this.tournament = tournament;
-    }
     
-    protected void setFinalTable(boolean finalTable) {
+    void setFinalTable(boolean finalTable) {
         isFinalTable = finalTable;
     }
     
@@ -222,13 +213,12 @@ public class TournamentTable {
     public boolean equals(Object o) {
         if (this == o) return true;
         if (o == null || getClass() != o.getClass()) return false;
-        TournamentTable that = (TournamentTable) o;
-        return Objects.equals(id, that.id);
+        return id != null && id.equals(((TournamentTable) o).id);
     }
     
     @Override
     public int hashCode() {
-        return Objects.hash(id);
+        return TournamentTable.class.hashCode();
     }
     
     @Override

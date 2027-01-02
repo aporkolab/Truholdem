@@ -1,85 +1,66 @@
 package com.truholdem.dto;
 
-import com.truholdem.model.*;
+import com.truholdem.model.BlindLevel;
+import com.truholdem.model.Tournament;
+import com.truholdem.model.TournamentRegistration;
+import com.truholdem.model.TournamentStatus;
+import com.truholdem.model.TournamentTable;
+import com.truholdem.model.TournamentType;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
-
+/**
+ * @param organizerId the user who may start and pause the tournament; null for tournaments of older versions
+ * @param nextBlinds null at the last level
+ * @param duration hours:minutes:seconds since the start; null before it
+ */
 public record TournamentDetailResponse(
     UUID id,
     String name,
+    UUID organizerId,
     TournamentType type,
     TournamentStatus status,
-    
-    
+
     int registeredPlayers,
     int playersRemaining,
     int minPlayers,
     int maxPlayers,
-    
-    
+
     int currentLevel,
     BlindLevelInfo currentBlinds,
     BlindLevelInfo nextBlinds,
     long secondsToNextLevel,
-    
-    
+
     int startingChips,
     int averageStack,
     int chipLeaderStack,
     String chipLeaderName,
-    
-    
+
     int buyIn,
     int prizePool,
     List<Integer> payoutStructure,
     int paidPositions,
-    
-    
+
     int tableCount,
     List<TableSummary> tables,
-    
-    
+
     Instant createdAt,
     Instant startTime,
     String duration
 ) {
-    
+
     public static TournamentDetailResponse from(Tournament tournament) {
-        BlindLevel current = tournament.getCurrentBlindLevel();
-        BlindLevel next = tournament.getBlindStructure().getLevelAt(tournament.getCurrentLevel() + 1);
-        
-        long secondsToNext = 0;
-        if (tournament.getLevelStartTime() != null) {
-            long elapsed = Duration.between(tournament.getLevelStartTime(), Instant.now()).toSeconds();
-            long levelDuration = tournament.getBlindStructure().getLevelDurationMinutes() * 60L;
-            secondsToNext = Math.max(0, levelDuration - elapsed);
-        }
-        
-        String chipLeaderName = null;
-        int chipLeaderStack = 0;
-        var chipLeader = tournament.getChipLeader();
-        if (chipLeader.isPresent()) {
-            chipLeaderName = chipLeader.get().getPlayerName();
-            chipLeaderStack = chipLeader.get().getCurrentChips();
-        }
-        
-        String durationStr = null;
-        if (tournament.getStartTime() != null) {
-            Duration d = Duration.between(tournament.getStartTime(), Instant.now());
-            durationStr = String.format("%d:%02d:%02d", d.toHours(), d.toMinutesPart(), d.toSecondsPart());
-        }
-        
-        List<TableSummary> tableSummaries = tournament.getActiveTables().stream()
-            .map(TableSummary::from)
-            .toList();
-        
+        Optional<TournamentRegistration> chipLeader = tournament.getChipLeader();
+        List<TableSummary> tables = tournament.getActiveTables().stream().map(TableSummary::from).toList();
+
         return new TournamentDetailResponse(
             tournament.getId(),
             tournament.getName(),
+            tournament.getOrganizerId(),
             tournament.getTournamentType(),
             tournament.getStatus(),
             tournament.getRegistrations().size(),
@@ -87,33 +68,49 @@ public record TournamentDetailResponse(
             tournament.getMinPlayers(),
             tournament.getMaxPlayers(),
             tournament.getCurrentLevel(),
-            BlindLevelInfo.from(current, tournament.getCurrentLevel()),
-            BlindLevelInfo.from(next, tournament.getCurrentLevel() + 1),
-            secondsToNext,
+            BlindLevelInfo.current(tournament),
+            BlindLevelInfo.next(tournament),
+            tournament.getTimeToNextLevel().toSeconds(),
             tournament.getStartingChips(),
             tournament.getAverageStack(),
-            chipLeaderStack,
-            chipLeaderName,
+            chipLeader.map(TournamentRegistration::getCurrentChips).orElse(0),
+            chipLeader.map(TournamentRegistration::getPlayerName).orElse(null),
             tournament.getBuyIn(),
             tournament.getPrizePool(),
             tournament.getPayoutStructure(),
             tournament.getPaidPositions(),
-            tournament.getActiveTables().size(),
-            tableSummaries,
+            tables.size(),
+            tables,
             tournament.getCreatedAt(),
             tournament.getStartTime(),
-            durationStr
+            tournament.getStartTime() == null ? null : format(tournament.getDuration())
         );
     }
-    
-    
+
+    private static String format(Duration duration) {
+        return String.format("%d:%02d:%02d",
+            duration.toHours(), duration.toMinutesPart(), duration.toSecondsPart());
+    }
+
     public record BlindLevelInfo(
         int level,
         int smallBlind,
         int bigBlind,
         int ante
     ) {
-        public static BlindLevelInfo from(BlindLevel level, int levelNumber) {
+        public static BlindLevelInfo current(Tournament tournament) {
+            return from(tournament, tournament.getCurrentLevel());
+        }
+
+        /** Null at the last level. */
+        public static BlindLevelInfo next(Tournament tournament) {
+            return tournament.getBlindStructure().hasMoreLevels(tournament.getCurrentLevel())
+                ? from(tournament, tournament.getCurrentLevel() + 1)
+                : null;
+        }
+
+        private static BlindLevelInfo from(Tournament tournament, int levelNumber) {
+            BlindLevel level = tournament.getBlindStructure().getLevelAt(levelNumber);
             return new BlindLevelInfo(
                 levelNumber,
                 level.getSmallBlind(),
@@ -122,8 +119,7 @@ public record TournamentDetailResponse(
             );
         }
     }
-    
-    
+
     public record TableSummary(
         UUID id,
         int tableNumber,

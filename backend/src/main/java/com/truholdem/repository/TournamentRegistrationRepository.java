@@ -26,7 +26,10 @@ public interface TournamentRegistrationRepository extends JpaRepository<Tourname
     @Query("SELECT r FROM TournamentRegistration r WHERE r.tournament.id = :tournamentId ORDER BY r.finishPosition ASC NULLS LAST")
     List<TournamentRegistration> findByTournamentIdOrderByPosition(@Param("tournamentId") UUID tournamentId);
     
-    @Query("SELECT r FROM TournamentRegistration r WHERE r.tournament.id = :tournamentId ORDER BY r.currentChips DESC")
+    @Query("""
+            SELECT r FROM TournamentRegistration r
+            WHERE r.tournament.id = :tournamentId
+            ORDER BY r.currentChips DESC, r.finishPosition ASC NULLS FIRST""")
     List<TournamentRegistration> findByTournamentIdOrderByChipsDesc(@Param("tournamentId") UUID tournamentId);
 
     @Query("SELECT COUNT(r) FROM TournamentRegistration r WHERE r.tournament.id = :tournamentId")
@@ -44,6 +47,8 @@ public interface TournamentRegistrationRepository extends JpaRepository<Tourname
     List<TournamentRegistration> findByPlayerIdOrderByRegisteredAtDesc(UUID playerId);
     
     List<TournamentRegistration> findByStatus(RegistrationStatus status);
+
+    long countByStatus(RegistrationStatus status);
 
     @Query("SELECT r FROM TournamentRegistration r WHERE r.playerName = :playerName AND r.finishPosition = 1")
     List<TournamentRegistration> findWinsByPlayerName(@Param("playerName") String playerName);

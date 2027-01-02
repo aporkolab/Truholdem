@@ -98,10 +98,6 @@ public class TournamentRegistration {
         }
         
         this.currentChips = Math.max(0, newChips);
-        
-        if (this.currentChips == 0 && !canRebuy()) {
-            
-        }
     }
     
     
@@ -287,9 +283,6 @@ public class TournamentRegistration {
     
     
     
-    protected void setTournament(Tournament tournament) {
-        this.tournament = tournament;
-    }
     
     public void setChips(int chips) {
         this.currentChips = chips;
@@ -299,13 +292,12 @@ public class TournamentRegistration {
     public boolean equals(Object o) {
         if (this == o) return true;
         if (o == null || getClass() != o.getClass()) return false;
-        TournamentRegistration that = (TournamentRegistration) o;
-        return Objects.equals(id, that.id);
+        return id != null && id.equals(((TournamentRegistration) o).id);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(id);
+        return TournamentRegistration.class.hashCode();
     }
 
     @Override

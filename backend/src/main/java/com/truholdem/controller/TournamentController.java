@@ -1,28 +1,42 @@
 package com.truholdem.controller;
 
 import com.truholdem.config.api.ApiV1Config;
-import com.truholdem.dto.*;
-import com.truholdem.model.*;
+import com.truholdem.dto.CreateTournamentRequest;
+import com.truholdem.dto.LeaderboardEntryDto;
+import com.truholdem.dto.RebuyRequest;
+import com.truholdem.dto.RegisterForTournamentRequest;
+import com.truholdem.dto.TournamentDetailResponse;
+import com.truholdem.dto.TournamentDetailResponse.BlindLevelInfo;
+import com.truholdem.dto.TournamentDetailResponse.TableSummary;
+import com.truholdem.dto.TournamentSummaryResponse;
+import com.truholdem.model.Tournament;
+import com.truholdem.model.TournamentRegistration;
+import com.truholdem.model.TournamentTable;
+import com.truholdem.model.User;
+import com.truholdem.service.TournamentAuthorizationService;
 import com.truholdem.service.TournamentService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
-import io.swagger.v3.oas.annotations.media.Content;
-import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
 import java.util.UUID;
 import java.util.stream.IntStream;
-
 
 @RestController
 @ApiV1Config
@@ -31,53 +45,41 @@ import java.util.stream.IntStream;
 @SecurityRequirement(name = "bearerAuth")
 public class TournamentController {
 
-    private static final Logger log = LoggerFactory.getLogger(TournamentController.class);
-
     private final TournamentService tournamentService;
+    private final TournamentAuthorizationService authorizationService;
 
-    public TournamentController(TournamentService tournamentService) {
+    public TournamentController(TournamentService tournamentService,
+                                TournamentAuthorizationService authorizationService) {
         this.tournamentService = tournamentService;
+        this.authorizationService = authorizationService;
     }
 
-    
-
     @PostMapping
-    @Operation(summary = "Create a new tournament", description = "Creates a new poker tournament with the specified configuration")
+    @Operation(summary = "Create a new tournament", description = "The creator becomes the organizer, who may start, pause and resume the tournament. A sit-and-go starts by itself when it is full.")
     @ApiResponses({
         @ApiResponse(responseCode = "201", description = "Tournament created successfully"),
         @ApiResponse(responseCode = "400", description = "Invalid tournament configuration")
     })
     public ResponseEntity<TournamentDetailResponse> createTournament(
-            @Valid @RequestBody CreateTournamentRequest request) {
-        
-        log.info("Creating tournament: {} (type: {})", request.name(), request.type());
-        
-        Tournament tournament = tournamentService.createTournament(request);
-        
+            @Valid @RequestBody CreateTournamentRequest request,
+            @AuthenticationPrincipal User user) {
+        Tournament tournament = tournamentService.createTournament(request, user.getId());
         return ResponseEntity.status(HttpStatus.CREATED)
             .body(TournamentDetailResponse.from(tournament));
     }
 
-    
-
     @GetMapping
     @Operation(summary = "List tournaments", description = "Returns a list of tournaments, optionally filtered by status")
     @ApiResponses({
-        @ApiResponse(responseCode = "200", description = "List of tournaments")
+        @ApiResponse(responseCode = "200", description = "List of tournaments"),
+        @ApiResponse(responseCode = "400", description = "Unknown status")
     })
     public ResponseEntity<List<TournamentSummaryResponse>> listTournaments(
             @Parameter(description = "Filter by status: OPEN, RUNNING, PAUSED, COMPLETED, or ALL")
             @RequestParam(required = false, defaultValue = "all") String status) {
-        
-        log.debug("Listing tournaments with status filter: {}", status);
-        
-        List<Tournament> tournaments = tournamentService.getTournamentsByStatus(status);
-        
-        List<TournamentSummaryResponse> response = tournaments.stream()
+        return ResponseEntity.ok(tournamentService.getTournamentsByStatus(status).stream()
             .map(TournamentSummaryResponse::from)
-            .toList();
-        
-        return ResponseEntity.ok(response);
+            .toList());
     }
 
     @GetMapping("/{id}")
@@ -89,102 +91,102 @@ public class TournamentController {
     public ResponseEntity<TournamentDetailResponse> getTournament(
             @Parameter(description = "Tournament ID")
             @PathVariable UUID id) {
-        
-        log.debug("Fetching tournament: {}", id);
-        
-        Tournament tournament = tournamentService.getTournament(id);
-        
-        return ResponseEntity.ok(TournamentDetailResponse.from(tournament));
+        return ResponseEntity.ok(getDetails(id));
     }
 
-    
-
     @PostMapping("/{id}/register")
-    @Operation(summary = "Register for tournament", description = "Registers a player for the tournament")
+    @Operation(summary = "Register for tournament",
+               description = "Registers the logged-in user. Everything in the body is optional; only admins can register somebody else.")
     @ApiResponses({
         @ApiResponse(responseCode = "200", description = "Registration successful"),
-        @ApiResponse(responseCode = "400", description = "Registration not allowed"),
+        @ApiResponse(responseCode = "403", description = "Not your own player ID"),
         @ApiResponse(responseCode = "404", description = "Tournament not found"),
-        @ApiResponse(responseCode = "409", description = "Player already registered")
+        @ApiResponse(responseCode = "409", description = "Already registered, name taken, tournament full or started")
     })
     public ResponseEntity<TournamentDetailResponse> registerForTournament(
             @Parameter(description = "Tournament ID")
             @PathVariable UUID id,
-            @Valid @RequestBody RegisterForTournamentRequest request) {
-        
-        log.info("Registering player {} ({}) for tournament {}", 
-                 request.playerName(), request.playerId(), id);
-        
-        tournamentService.registerPlayer(id, request.playerId(), request.playerName());
-        
-        Tournament tournament = tournamentService.getTournament(id);
-        
-        return ResponseEntity.ok(TournamentDetailResponse.from(tournament));
+            @Valid @RequestBody(required = false) RegisterForTournamentRequest request,
+            @AuthenticationPrincipal User user) {
+        UUID playerId = request == null || request.playerId() == null ? user.getId() : request.playerId();
+        String playerName = request == null || request.playerName() == null
+            ? user.getUsername() : request.playerName();
+        authorizationService.checkActsForThemselves(playerId, user);
+
+        tournamentService.registerPlayer(id, playerId, playerName);
+        return ResponseEntity.ok(getDetails(id));
     }
 
     @DeleteMapping("/{id}/register/{playerId}")
-    @Operation(summary = "Unregister from tournament", description = "Removes a player's registration from the tournament")
+    @Operation(summary = "Unregister from tournament",
+               description = "Only before the start. Only admins can unregister somebody else.")
     @ApiResponses({
         @ApiResponse(responseCode = "204", description = "Unregistration successful"),
-        @ApiResponse(responseCode = "400", description = "Cannot unregister"),
-        @ApiResponse(responseCode = "404", description = "Tournament or player not found")
+        @ApiResponse(responseCode = "403", description = "Not your own player ID"),
+        @ApiResponse(responseCode = "404", description = "Tournament not found"),
+        @ApiResponse(responseCode = "409", description = "Not registered, or the tournament has started")
     })
     public ResponseEntity<Void> unregisterFromTournament(
             @Parameter(description = "Tournament ID")
             @PathVariable UUID id,
             @Parameter(description = "Player ID")
-            @PathVariable UUID playerId) {
-        
-        log.info("Unregistering player {} from tournament {}", playerId, id);
-        
+            @PathVariable UUID playerId,
+            @AuthenticationPrincipal User user) {
+        authorizationService.checkActsForThemselves(playerId, user);
         tournamentService.unregisterPlayer(id, playerId);
-        
         return ResponseEntity.noContent().build();
     }
 
-    
-
     @PostMapping("/{id}/start")
-    @Operation(summary = "Start tournament", description = "Starts the tournament (admin only)")
+    @Operation(summary = "Start tournament", description = "Seats the players and starts the clock (organizer or admin only)")
     @ApiResponses({
         @ApiResponse(responseCode = "200", description = "Tournament started"),
-        @ApiResponse(responseCode = "400", description = "Cannot start tournament"),
-        @ApiResponse(responseCode = "404", description = "Tournament not found")
+        @ApiResponse(responseCode = "403", description = "Not the organizer"),
+        @ApiResponse(responseCode = "404", description = "Tournament not found"),
+        @ApiResponse(responseCode = "409", description = "Not enough players or already started")
     })
     public ResponseEntity<TournamentDetailResponse> startTournament(
             @Parameter(description = "Tournament ID")
-            @PathVariable UUID id) {
-        
-        log.info("Starting tournament: {}", id);
-        
+            @PathVariable UUID id,
+            @AuthenticationPrincipal User user) {
+        authorizationService.checkIsOrganizer(id, user);
         tournamentService.startTournament(id);
-        
-        Tournament tournament = tournamentService.getTournament(id);
-        
-        return ResponseEntity.ok(TournamentDetailResponse.from(tournament));
+        return ResponseEntity.ok(getDetails(id));
     }
 
     @PostMapping("/{id}/pause")
-    @Operation(summary = "Pause tournament", description = "Pauses a running tournament (admin only)")
+    @Operation(summary = "Pause tournament", description = "Stops the clock of a running tournament (organizer or admin only)")
     @ApiResponses({
         @ApiResponse(responseCode = "200", description = "Tournament paused"),
-        @ApiResponse(responseCode = "400", description = "Cannot pause tournament"),
-        @ApiResponse(responseCode = "404", description = "Tournament not found")
+        @ApiResponse(responseCode = "403", description = "Not the organizer"),
+        @ApiResponse(responseCode = "404", description = "Tournament not found"),
+        @ApiResponse(responseCode = "409", description = "Tournament is not running")
     })
     public ResponseEntity<TournamentDetailResponse> pauseTournament(
             @Parameter(description = "Tournament ID")
-            @PathVariable UUID id) {
-        
-        log.info("Pausing tournament: {}", id);
-        
+            @PathVariable UUID id,
+            @AuthenticationPrincipal User user) {
+        authorizationService.checkIsOrganizer(id, user);
         tournamentService.pauseTournament(id);
-        
-        Tournament tournament = tournamentService.getTournament(id);
-        
-        return ResponseEntity.ok(TournamentDetailResponse.from(tournament));
+        return ResponseEntity.ok(getDetails(id));
     }
 
-    
+    @PostMapping("/{id}/resume")
+    @Operation(summary = "Resume tournament", description = "Lets the clock of a paused tournament run on (organizer or admin only)")
+    @ApiResponses({
+        @ApiResponse(responseCode = "200", description = "Tournament resumed"),
+        @ApiResponse(responseCode = "403", description = "Not the organizer"),
+        @ApiResponse(responseCode = "404", description = "Tournament not found"),
+        @ApiResponse(responseCode = "409", description = "Tournament is not paused")
+    })
+    public ResponseEntity<TournamentDetailResponse> resumeTournament(
+            @Parameter(description = "Tournament ID")
+            @PathVariable UUID id,
+            @AuthenticationPrincipal User user) {
+        authorizationService.checkIsOrganizer(id, user);
+        tournamentService.resumeTournament(id);
+        return ResponseEntity.ok(getDetails(id));
+    }
 
     @GetMapping("/{id}/tables")
     @Operation(summary = "Get tournament tables", description = "Returns all active tables in the tournament")
@@ -192,19 +194,12 @@ public class TournamentController {
         @ApiResponse(responseCode = "200", description = "List of tables"),
         @ApiResponse(responseCode = "404", description = "Tournament not found")
     })
-    public ResponseEntity<List<TournamentDetailResponse.TableSummary>> getTournamentTables(
+    public ResponseEntity<List<TableSummary>> getTournamentTables(
             @Parameter(description = "Tournament ID")
             @PathVariable UUID id) {
-        
-        log.debug("Fetching tables for tournament: {}", id);
-        
-        List<TournamentTable> tables = tournamentService.getTournamentTables(id);
-        
-        List<TournamentDetailResponse.TableSummary> response = tables.stream()
-            .map(TournamentDetailResponse.TableSummary::from)
-            .toList();
-        
-        return ResponseEntity.ok(response);
+        return ResponseEntity.ok(tournamentService.getTournamentTables(id).stream()
+            .map(TableSummary::from)
+            .toList());
     }
 
     @GetMapping("/{id}/tables/{tableId}")
@@ -218,18 +213,11 @@ public class TournamentController {
             @PathVariable UUID id,
             @Parameter(description = "Table ID")
             @PathVariable UUID tableId) {
-        
-        log.debug("Fetching table {} for tournament {}", tableId, id);
-        
-        TournamentTable table = tournamentService.getTournamentTable(id, tableId);
-        
-        return ResponseEntity.ok(TableDetailResponse.from(table));
+        return ResponseEntity.ok(TableDetailResponse.from(tournamentService.getTournamentTable(id, tableId)));
     }
 
-    
-
     @GetMapping("/{id}/leaderboard")
-    @Operation(summary = "Get tournament leaderboard", description = "Returns player standings ordered by chip count")
+    @Operation(summary = "Get tournament leaderboard", description = "Players who are still in by chip count, then the others by finishing place")
     @ApiResponses({
         @ApiResponse(responseCode = "200", description = "Leaderboard entries"),
         @ApiResponse(responseCode = "404", description = "Tournament not found")
@@ -237,19 +225,11 @@ public class TournamentController {
     public ResponseEntity<List<LeaderboardEntryDto>> getLeaderboard(
             @Parameter(description = "Tournament ID")
             @PathVariable UUID id) {
-        
-        log.debug("Fetching leaderboard for tournament: {}", id);
-        
         List<TournamentRegistration> registrations = tournamentService.getLeaderboard(id);
-        
-        List<LeaderboardEntryDto> leaderboard = IntStream.range(0, registrations.size())
+        return ResponseEntity.ok(IntStream.range(0, registrations.size())
             .mapToObj(i -> LeaderboardEntryDto.from(registrations.get(i), i + 1))
-            .toList();
-        
-        return ResponseEntity.ok(leaderboard);
+            .toList());
     }
-
-    
 
     @GetMapping("/{id}/blinds")
     @Operation(summary = "Get blind levels", description = "Returns current and next blind levels with time remaining")
@@ -260,38 +240,30 @@ public class TournamentController {
     public ResponseEntity<BlindInfoResponse> getBlindInfo(
             @Parameter(description = "Tournament ID")
             @PathVariable UUID id) {
-        
-        log.debug("Fetching blind info for tournament: {}", id);
-        
-        Tournament tournament = tournamentService.getTournament(id);
-        
-        return ResponseEntity.ok(BlindInfoResponse.from(tournament));
+        return ResponseEntity.ok(BlindInfoResponse.from(tournamentService.getTournament(id)));
     }
 
-    
-
     @PostMapping("/{id}/rebuy")
-    @Operation(summary = "Request rebuy", description = "Process a rebuy request for a player in a rebuy tournament")
+    @Operation(summary = "Request rebuy", description = "Buys another starting stack in a rebuy tournament. Only admins can do this for somebody else.")
     @ApiResponses({
         @ApiResponse(responseCode = "200", description = "Rebuy successful"),
-        @ApiResponse(responseCode = "400", description = "Rebuy not allowed"),
-        @ApiResponse(responseCode = "404", description = "Tournament or player not found")
+        @ApiResponse(responseCode = "403", description = "Not your own player ID"),
+        @ApiResponse(responseCode = "404", description = "Tournament or player not found"),
+        @ApiResponse(responseCode = "409", description = "Rebuy not allowed (any more)")
     })
     public ResponseEntity<RebuyResponse> requestRebuy(
             @Parameter(description = "Tournament ID")
             @PathVariable UUID id,
-            @Valid @RequestBody RebuyRequest request) {
-        
-        log.info("Processing rebuy for player {} in tournament {}", request.playerId(), id);
-        
-        TournamentRegistration registration = tournamentService.processRebuy(id, request.playerId());
-        
-        return ResponseEntity.ok(RebuyResponse.from(registration));
+            @Valid @RequestBody RebuyRequest request,
+            @AuthenticationPrincipal User user) {
+        authorizationService.checkActsForThemselves(request.playerId(), user);
+        return ResponseEntity.ok(RebuyResponse.from(tournamentService.processRebuy(id, request.playerId())));
     }
 
-    
+    private TournamentDetailResponse getDetails(UUID id) {
+        return TournamentDetailResponse.from(tournamentService.getTournament(id));
+    }
 
-    
     public record TableDetailResponse(
         UUID id,
         int tableNumber,
@@ -312,37 +284,27 @@ public class TournamentController {
         }
     }
 
-    
+    /**
+     * @param nextBlinds null at the last level
+     */
     public record BlindInfoResponse(
         int currentLevel,
-        TournamentDetailResponse.BlindLevelInfo currentBlinds,
-        TournamentDetailResponse.BlindLevelInfo nextBlinds,
+        BlindLevelInfo currentBlinds,
+        BlindLevelInfo nextBlinds,
         long secondsToNextLevel,
         int levelDurationMinutes
     ) {
         public static BlindInfoResponse from(Tournament tournament) {
-            BlindLevel current = tournament.getCurrentBlindLevel();
-            BlindLevel next = tournament.getBlindStructure().getLevelAt(tournament.getCurrentLevel() + 1);
-            
-            long secondsToNext = 0;
-            if (tournament.getLevelStartTime() != null && tournament.getStatus().isPlayable()) {
-                java.time.Duration elapsed = java.time.Duration.between(
-                    tournament.getLevelStartTime(), java.time.Instant.now());
-                long levelDuration = tournament.getBlindStructure().getLevelDurationMinutes() * 60L;
-                secondsToNext = Math.max(0, levelDuration - elapsed.toSeconds());
-            }
-            
             return new BlindInfoResponse(
                 tournament.getCurrentLevel(),
-                TournamentDetailResponse.BlindLevelInfo.from(current, tournament.getCurrentLevel()),
-                TournamentDetailResponse.BlindLevelInfo.from(next, tournament.getCurrentLevel() + 1),
-                secondsToNext,
+                BlindLevelInfo.current(tournament),
+                BlindLevelInfo.next(tournament),
+                tournament.getTimeToNextLevel().toSeconds(),
                 tournament.getBlindStructure().getLevelDurationMinutes()
             );
         }
     }
 
-    
     public record RebuyResponse(
         UUID playerId,
         String playerName,
