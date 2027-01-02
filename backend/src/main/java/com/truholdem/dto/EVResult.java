@@ -1,143 +1,83 @@
 package com.truholdem.dto;
 
+import java.util.Locale;
+
 import com.truholdem.model.PlayerAction;
 
-
+/**
+ * What an action is worth in chips compared to folding, if nobody bets any more after it.
+ *
+ * @param evPercentOfPot  the expected value in percent of the pot before the action
+ * @param breakEvenEquity the equity above which the action wins chips
+ * @param equityDelta     how far the actual equity is above that
+ * @param amountRequired  the chips that the action costs
+ * @param potSize         the pot before the action
+ */
 public record EVResult(
-    
-    PlayerAction action,
-    
-    
-    double expectedValue,
-    
-    
-    double evPercentOfPot,
-    
-    
-    double breakEvenEquity,
-    
-    
-    double actualEquity,
-    
-    
-    double equityDelta,
-    
-    
-    int amountRequired,
-    
-    
-    int potSize,
-    
-    
-    boolean isProfitable,
-    
-    
-    String explanation
-) {
-    
-    public static EVResult forFold(int potSize, double actualEquity) {
-        return new EVResult(
-            PlayerAction.FOLD,
-            0,
-            0,
-            0,
-            actualEquity,
-            actualEquity, 
-            0,
-            potSize,
-            true, 
-            "Folding costs nothing but surrenders pot equity"
-        );
+        PlayerAction action,
+        double expectedValue,
+        double evPercentOfPot,
+        double breakEvenEquity,
+        double actualEquity,
+        double equityDelta,
+        int amountRequired,
+        int potSize,
+        boolean isProfitable,
+        String explanation) {
+
+    public static EVResult forFold(int potSize, double equity) {
+        return of(PlayerAction.FOLD, 0, 0, equity, 0, potSize,
+                "Folding costs nothing but gives up the pot");
     }
-    
-    
+
+    public static EVResult forCheck(int potSize, double equity) {
+        return of(PlayerAction.CHECK, equity * potSize, 0, equity, 0, potSize, format(
+                "Check for free with %.1f%% equity", equity * 100));
+    }
+
     public static EVResult forCall(int potSize, int callAmount, double equity) {
-        int totalPot = potSize + callAmount;
-        double ev = (equity * totalPot) - callAmount;
-        double evPercent = (ev / potSize) * 100;
-        
-        
-        double breakEven = (double) callAmount / totalPot;
-        double delta = equity - breakEven;
-        
-        String explanation = String.format(
-            "Call %d into %d pot. Need %.1f%% equity to break even. We have %.1f%% → %s EV",
-            callAmount, potSize, breakEven * 100, equity * 100, ev >= 0 ? "+" : ""
-        );
-        
-        return new EVResult(
-            PlayerAction.CALL,
-            ev,
-            evPercent,
-            breakEven,
-            equity,
-            delta,
-            callAmount,
-            potSize,
-            ev >= 0,
-            explanation
-        );
+        int finalPot = potSize + callAmount;
+        double breakEven = (double) callAmount / finalPot;
+        return of(PlayerAction.CALL, equity * finalPot - callAmount, breakEven, equity, callAmount, potSize, format(
+                "Call %d into a pot of %d. That needs %.1f%% equity and there is %.1f%%",
+                callAmount, potSize, breakEven * 100, equity * 100));
     }
-    
-    
-    public static EVResult forBetOrRaise(PlayerAction action, int potSize, int betAmount, 
-                                         double equity, double foldEquity) {
-        
-        double foldEV = foldEquity * potSize;
-        
-        
-        int newPot = potSize + betAmount;
-        double callByVillainEV = (equity * (newPot + betAmount)) - betAmount;
-        double callWeight = 1 - foldEquity;
-        
-        double totalEV = foldEV + (callWeight * callByVillainEV);
-        double evPercent = (totalEV / potSize) * 100;
-        
-        
-        
-        double requiredShowdownEquity = (foldEquity > 0) ? 
-            ((double) betAmount / (newPot + betAmount)) * (1 - foldEquity) : 
-            (double) betAmount / (newPot + betAmount);
-        
-        String explanation = String.format(
-            "%s %d. Fold equity: %.0f%%. If called, need %.1f%% equity (have %.1f%%). Total EV: %+.1f",
-            action == PlayerAction.BET ? "Bet" : "Raise",
-            betAmount, foldEquity * 100, requiredShowdownEquity * 100, equity * 100, totalEV
-        );
-        
-        return new EVResult(
-            action,
-            totalEV,
-            evPercent,
-            requiredShowdownEquity,
-            equity,
-            equity - requiredShowdownEquity,
-            betAmount,
-            potSize,
-            totalEV >= 0,
-            explanation
-        );
+
+    /** @param foldEquity the chance that everybody folds to the bet */
+    public static EVResult forBet(int potSize, int betAmount, double equity, double foldEquity) {
+        return forBetOrRaise(PlayerAction.BET, potSize, 0, betAmount, equity, foldEquity);
     }
-    
-    
-    public int compareToAction(EVResult other) {
-        return Double.compare(this.expectedValue, other.expectedValue);
+
+    /**
+     * @param toCall the part of the amount that only matches the bet of the opponent
+     * @param amount all the chips that the raise costs
+     * @param foldEquity the chance that everybody folds to the raise
+     */
+    public static EVResult forRaise(int potSize, int toCall, int amount, double equity, double foldEquity) {
+        return forBetOrRaise(PlayerAction.RAISE, potSize, toCall, amount, equity, foldEquity);
     }
-    
-    
-    public String formattedEV() {
-        return String.format("%+.1f chips (%.1f%% of pot)", 
-            expectedValue, evPercentOfPot);
+
+    private static EVResult forBetOrRaise(PlayerAction action, int potSize, int toCall, int amount,
+                                          double equity, double foldEquity) {
+        int finalPot = potSize + amount + amount - toCall;
+        double called = 1 - foldEquity;
+        double ev = foldEquity * potSize + called * (equity * finalPot - amount);
+        double breakEven = called == 0 ? 0
+                : Math.max(0, (amount - foldEquity * potSize / called) / finalPot);
+        return of(action, ev, breakEven, equity, amount, potSize, format(
+                "%s %d into a pot of %d. Everybody folds in %.0f%%. Otherwise it needs %.1f%% equity and there is %.1f%%",
+                action == PlayerAction.BET ? "Bet" : "Raise with", amount, potSize,
+                foldEquity * 100, breakEven * 100, equity * 100));
     }
-    
-    
-    public String getRecommendationStrength() {
-        if (evPercentOfPot > 30) return "STRONGLY RECOMMENDED";
-        if (evPercentOfPot > 15) return "RECOMMENDED";
-        if (evPercentOfPot > 5) return "SLIGHTLY +EV";
-        if (evPercentOfPot > -5) return "NEUTRAL";
-        if (evPercentOfPot > -15) return "SLIGHTLY -EV";
-        if (evPercentOfPot > -30) return "NOT RECOMMENDED";
-        return "STRONGLY NOT RECOMMENDED";
+
+    private static EVResult of(PlayerAction action, double ev, double breakEven, double equity,
+                               int amount, int potSize, String explanation) {
+        double percentOfPot = potSize == 0 ? 0 : ev / potSize * 100;
+        return new EVResult(action, ev, percentOfPot, breakEven, equity, equity - breakEven,
+                amount, potSize, ev >= 0, explanation);
+    }
+
+    private static String format(String text, Object... values) {
+        return String.format(Locale.ROOT, text, values);
     }
 }

@@ -32,54 +32,26 @@ public record Position(int seatNumber, PositionType type) implements Comparable<
 
 
     private static PositionType calculatePositionType(int seatNumber, int dealerPosition, int totalPlayers) {
-
-        int relativePosition = (seatNumber - dealerPosition + totalPlayers) % totalPlayers;
-
-
-        if (relativePosition == 0) {
+        int seatsAfterDealer = Math.floorMod(seatNumber - dealerPosition, totalPlayers);
+        if (seatsAfterDealer == 0) {
             return PositionType.DEALER;
         }
-
-
-        if (relativePosition == 1) {
+        if (totalPlayers == 2 || seatsAfterDealer == 2) {
+            return PositionType.BIG_BLIND; // heads-up the dealer posts the small blind
+        }
+        if (seatsAfterDealer == 1) {
             return PositionType.SMALL_BLIND;
         }
-
-
-        if (relativePosition == 2) {
-            return PositionType.BIG_BLIND;
-        }
-
-
-        if (totalPlayers == 2) {
-            return relativePosition == 0 ? PositionType.SMALL_BLIND : PositionType.BIG_BLIND;
-        }
-
-
-        int positionsAfterBlinds = totalPlayers - 3;
-        int positionFromBlinds = relativePosition - 3;
-
-        if (positionsAfterBlinds <= 0) {
-
-            return PositionType.EARLY;
-        }
-
-
-        if (relativePosition == totalPlayers - 1) {
+        if (seatsAfterDealer == totalPlayers - 1) {
             return PositionType.CUTOFF;
         }
 
-
-        int earlyPositions = (positionsAfterBlinds + 1) / 3;
-        int middlePositions = (positionsAfterBlinds + 1) / 3;
-
-        if (positionFromBlinds < earlyPositions) {
+        int seatsAfterBlinds = seatsAfterDealer - 3;
+        int earlySeats = (totalPlayers - 2) / 3;
+        if (seatsAfterBlinds < earlySeats) {
             return PositionType.EARLY;
-        } else if (positionFromBlinds < earlyPositions + middlePositions) {
-            return PositionType.MIDDLE;
-        } else {
-            return PositionType.LATE;
         }
+        return seatsAfterBlinds < 2 * earlySeats ? PositionType.MIDDLE : PositionType.LATE;
     }
 
 

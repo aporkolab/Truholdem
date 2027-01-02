@@ -1,805 +1,680 @@
 package com.truholdem.service;
 
-import com.truholdem.domain.value.Position;
-import com.truholdem.dto.*;
-import com.truholdem.dto.GTORecommendationDto.ActionAlternative;
-import com.truholdem.dto.GTORecommendationDto.HandStrengthCategory;
-import com.truholdem.dto.HandAnalysisDto.*;
-import com.truholdem.model.*;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.IntFunction;
+import java.util.stream.Stream;
+
 import org.springframework.stereotype.Service;
 
-import java.util.*;
-import java.util.concurrent.*;
-import java.util.stream.Collectors;
+import com.truholdem.domain.value.Position;
+import com.truholdem.dto.EVResult;
+import com.truholdem.dto.EquityResult;
+import com.truholdem.dto.GTORecommendationDto;
+import com.truholdem.dto.GTORecommendationDto.ActionAlternative;
+import com.truholdem.dto.GTORecommendationDto.HandStrengthCategory;
+import com.truholdem.dto.HandAnalysisDto;
+import com.truholdem.dto.HandAnalysisDto.ActionAnalysis;
+import com.truholdem.dto.HandAnalysisDto.ActionAssessment;
+import com.truholdem.dto.HandAnalysisDto.DecisionAnalysis;
+import com.truholdem.dto.HandAnalysisDto.OverallAssessment;
+import com.truholdem.dto.HandAnalysisDto.StreetAnalysis;
+import com.truholdem.model.Card;
+import com.truholdem.model.GamePhase;
+import com.truholdem.model.HandHistory;
+import com.truholdem.model.HandHistory.ActionRecord;
+import com.truholdem.model.HandHistory.HandHistoryPlayer;
+import com.truholdem.model.HandRange;
+import com.truholdem.model.HandRanking;
+import com.truholdem.model.HandType;
+import com.truholdem.model.PlayerAction;
+import com.truholdem.model.PositionType;
+import com.truholdem.model.Suit;
+import com.truholdem.model.Value;
 
-
+/**
+ * Tells how good a hand is, what the possible actions are worth and how well somebody played a hand.
+ * The cards of the opponents come from an assumed range, and bets on later streets are left out of account.
+ */
 @Service
 public class HandAnalysisService {
 
-    private static final Logger logger = LoggerFactory.getLogger(HandAnalysisService.class);
+    private static final int DEFAULT_SIMULATIONS = 10_000;
+    private static final int QUICK_SIMULATIONS = 2_000;
+    /** With a narrow range, many opponents can rarely all get a hand. This limits how long I keep trying. */
+    private static final int MAX_DEALS_PER_SIMULATION = 50;
+    private static final int BOARD_SIZE = 5;
 
+    private static final double SMALL_BET = 0.33;
+    private static final double MEDIUM_BET = 0.66;
+    private static final double RAISE_FACTOR = 2.5;
 
-    private static final int DEFAULT_MONTE_CARLO_ITERATIONS = 10000;
-    private static final int QUICK_MONTE_CARLO_ITERATIONS = 2000;
-    private static final int PRECISE_MONTE_CARLO_ITERATIONS = 50000;
-
-
-    private static final double SMALL_BET_POT_RATIO = 0.33;
-    private static final double MEDIUM_BET_POT_RATIO = 0.66;
-    private static final double LARGE_BET_POT_RATIO = 1.0;
-
-
-    private static final double VALUE_BET_THRESHOLD = 0.65;
-    private static final double BLUFF_THRESHOLD = 0.30;
-    private static final double CALL_THRESHOLD_MODIFIER = 0.05;
+    private static final double VALUE_RAISE_EQUITY = 0.70;
+    private static final double VALUE_BET_EQUITY = 0.65;
+    private static final double THIN_VALUE_EQUITY = 0.45;
+    private static final double BLUFF_EQUITY = 0.30;
+    private static final double CALL_MARGIN = 0.05;
 
     private final HandEvaluator handEvaluator;
-    private final Random random = new Random();
-    private final ExecutorService executorService;
 
     public HandAnalysisService(HandEvaluator handEvaluator) {
         this.handEvaluator = handEvaluator;
-
-        this.executorService = Executors.newFixedThreadPool(
-            Runtime.getRuntime().availableProcessors()
-        );
     }
 
-
-
+    // ---- Equity ----
 
     public EquityResult calculateEquity(List<Card> heroHand, List<Card> communityCards,
-                                        HandRange villainRange, int numOpponents) {
-        return calculateEquity(heroHand, communityCards, villainRange,
-                              numOpponents, DEFAULT_MONTE_CARLO_ITERATIONS);
+                                        HandRange villainRange, int opponents) {
+        return calculateEquity(heroHand, communityCards, villainRange, opponents, DEFAULT_SIMULATIONS);
     }
 
+    public EquityResult calculateEquityQuick(List<Card> heroHand, List<Card> communityCards, HandRange villainRange) {
+        return calculateEquity(heroHand, communityCards, villainRange, 1, QUICK_SIMULATIONS);
+    }
 
-    public EquityResult calculateEquity(List<Card> heroHand, List<Card> communityCards,
-                                        HandRange villainRange, int numOpponents,
-                                        int iterations) {
+    /**
+     * @throws IllegalArgumentException if the cards are not possible or leave no hand for the opponents
+     */
+    public EquityResult calculateEquity(List<Card> heroHand, List<Card> communityCards, HandRange villainRange,
+                                        int opponents, int simulations) {
+        List<Card> board = communityCards == null ? List.of() : communityCards;
+        Set<Card> knownCards = checkCards(heroHand, board);
+        List<List<Card>> villainHands = villainRange.generateHands(knownCards);
+        if (villainHands.isEmpty()) {
+            throw new IllegalArgumentException("No hand of the range is possible with these cards");
+        }
+        List<Card> deck = getOtherCards(knownCards);
+
+        int done = 0;
+        int wins = 0;
+        int ties = 0;
+        double potShares = 0;
+        Map<HandType, Integer> handTypes = new EnumMap<>(HandType.class);
+        long deals = (long) simulations * MAX_DEALS_PER_SIMULATION;
+        while (done < simulations && deals-- > 0) {
+            Set<Card> dealtCards = new HashSet<>();
+            List<List<Card>> opponentHands = dealHands(villainHands, opponents, dealtCards);
+            if (opponentHands.size() < opponents) {
+                continue; // two of them got the same card
+            }
+            List<Card> fullBoard = dealBoard(board, deck, dealtCards);
+
+            HandRanking ranking = handEvaluator.evaluate(heroHand, fullBoard);
+            int equalHands = 0;
+            boolean beaten = false;
+            for (List<Card> opponentHand : opponentHands) {
+                int comparison = ranking.compareTo(handEvaluator.evaluate(opponentHand, fullBoard));
+                beaten |= comparison < 0;
+                equalHands += comparison == 0 ? 1 : 0;
+            }
+            if (!beaten) {
+                wins += equalHands == 0 ? 1 : 0;
+                ties += equalHands == 0 ? 0 : 1;
+                potShares += 1.0 / (equalHands + 1);
+            }
+            handTypes.merge(ranking.getHandType(), 1, Integer::sum);
+            done++;
+        }
+        if (done == 0) {
+            throw new IllegalArgumentException("The range is too narrow for " + opponents + " opponents");
+        }
+
+        Map<String, Double> handTypeBreakdown = new LinkedHashMap<>();
+        for (Map.Entry<HandType, Integer> handType : handTypes.entrySet()) {
+            handTypeBreakdown.put(handType.getKey().name(), (double) handType.getValue() / done);
+        }
+        return EquityResult.of(done, wins, ties, potShares, handTypeBreakdown);
+    }
+
+    private static Set<Card> checkCards(List<Card> heroHand, List<Card> board) {
         if (heroHand == null || heroHand.size() != 2) {
             throw new IllegalArgumentException("Hero must have exactly 2 hole cards");
         }
-
-
-        Set<Card> deadCards = new HashSet<>(heroHand);
-        if (communityCards != null) {
-            deadCards.addAll(communityCards);
+        if (board.size() > BOARD_SIZE) {
+            throw new IllegalArgumentException("There can be at most " + BOARD_SIZE + " community cards");
         }
-
-
-        List<List<Card>> villainHands = villainRange.generateHands(deadCards);
-        if (villainHands.isEmpty()) {
-            logger.warn("No valid villain hands in range after removing dead cards");
-            return EquityResult.simple(1.0, 0.0, 0.0, 0);
-        }
-
-
-        int wins = 0;
-        int ties = 0;
-        int losses = 0;
-        Map<String, Integer> handTypeCounts = new ConcurrentHashMap<>();
-
-        List<Card> communityCardsSafe = communityCards != null ?
-            new ArrayList<>(communityCards) : new ArrayList<>();
-
-
-        List<Card> remainingDeck = createRemainingDeck(deadCards);
-
-        for (int i = 0; i < iterations; i++) {
-
-            Collections.shuffle(remainingDeck, random);
-
-
-            List<Card> fullBoard = new ArrayList<>(communityCardsSafe);
-            int cardsNeeded = 5 - fullBoard.size();
-            int deckIndex = 0;
-
-            for (int j = 0; j < cardsNeeded && deckIndex < remainingDeck.size(); j++) {
-                fullBoard.add(remainingDeck.get(deckIndex++));
-            }
-
-
-            List<Card> villainHand = villainHands.get(random.nextInt(villainHands.size()));
-
-
-            Set<Card> usedCards = new HashSet<>(fullBoard);
-            usedCards.addAll(heroHand);
-            if (villainHand.stream().anyMatch(usedCards::contains)) {
-
-                continue;
-            }
-
-
-            HandRanking heroRanking = handEvaluator.evaluate(heroHand, fullBoard);
-            HandRanking villainRanking = handEvaluator.evaluate(villainHand, fullBoard);
-
-
-            handTypeCounts.merge(heroRanking.getHandType().name(), 1, Integer::sum);
-
-
-            int comparison = heroRanking.compareTo(villainRanking);
-            if (comparison > 0) wins++;
-            else if (comparison < 0) losses++;
-            else ties++;
-        }
-
-        int totalSimulations = wins + ties + losses;
-        if (totalSimulations == 0) {
-            logger.warn("No valid simulations completed");
-            return EquityResult.simple(0.5, 0.0, 0.5, 0);
-        }
-
-
-        double winProb = (double) wins / totalSimulations;
-        double tieProb = (double) ties / totalSimulations;
-        double loseProb = (double) losses / totalSimulations;
-
-
-        Map<String, Double> handTypeBreakdown = new HashMap<>();
-        for (Map.Entry<String, Integer> entry : handTypeCounts.entrySet()) {
-            handTypeBreakdown.put(entry.getKey(),
-                (double) entry.getValue() / totalSimulations);
-        }
-
-        logger.debug("Equity calculation: {} wins, {} ties, {} losses out of {} sims",
-            wins, ties, losses, totalSimulations);
-
-        return EquityResult.full(winProb, tieProb, loseProb, totalSimulations, handTypeBreakdown);
-    }
-
-
-    public EquityResult calculateEquityQuick(List<Card> heroHand, List<Card> communityCards,
-                                             HandRange villainRange) {
-        return calculateEquity(heroHand, communityCards, villainRange, 1, QUICK_MONTE_CARLO_ITERATIONS);
-    }
-
-
-    public EquityResult calculateEquityPrecise(List<Card> heroHand, List<Card> communityCards,
-                                               HandRange villainRange) {
-        return calculateEquity(heroHand, communityCards, villainRange, 1, PRECISE_MONTE_CARLO_ITERATIONS);
-    }
-
-
-
-
-    public Map<PlayerAction, EVResult> calculateAllEVs(List<Card> heroHand,
-                                                        List<Card> communityCards,
-                                                        int potSize, int betToCall,
-                                                        HandRange villainRange) {
-
-        EquityResult equity = calculateEquityQuick(heroHand, communityCards, villainRange);
-
-        Map<PlayerAction, EVResult> results = new EnumMap<>(PlayerAction.class);
-
-
-        results.put(PlayerAction.FOLD, EVResult.forFold(potSize, equity.equity()));
-
-
-        if (betToCall > 0) {
-            results.put(PlayerAction.CALL,
-                EVResult.forCall(potSize, betToCall, equity.equity()));
-        }
-
-
-        if (betToCall == 0) {
-            results.put(PlayerAction.CHECK,
-                EVResult.forCall(potSize, 0, equity.equity()));
-        }
-
-
-        double foldEquity = estimateFoldEquity(heroHand, communityCards, potSize, betToCall);
-
-        if (betToCall == 0) {
-
-            int smallBet = (int) (potSize * SMALL_BET_POT_RATIO);
-            int mediumBet = (int) (potSize * MEDIUM_BET_POT_RATIO);
-            int largeBet = potSize;
-
-            results.put(PlayerAction.BET,
-                EVResult.forBetOrRaise(PlayerAction.BET, potSize, mediumBet,
-                    equity.equity(), foldEquity));
-        } else {
-
-            int minRaise = betToCall * 2;
-            int standardRaise = (int) (betToCall * 2.5);
-
-            results.put(PlayerAction.RAISE,
-                EVResult.forBetOrRaise(PlayerAction.RAISE, potSize, standardRaise,
-                    equity.equity(), foldEquity));
-        }
-
-        return results;
-    }
-
-
-    public EVResult calculateEV(PlayerAction action, List<Card> heroHand,
-                                List<Card> communityCards, int potSize,
-                                int amount, HandRange villainRange) {
-        EquityResult equity = calculateEquityQuick(heroHand, communityCards, villainRange);
-        double foldEquity = estimateFoldEquity(heroHand, communityCards, potSize, amount);
-
-        return switch (action) {
-            case FOLD -> EVResult.forFold(potSize, equity.equity());
-            case CALL, CHECK -> EVResult.forCall(potSize, amount, equity.equity());
-            case BET -> EVResult.forBetOrRaise(PlayerAction.BET, potSize, amount,
-                equity.equity(), foldEquity);
-            case RAISE -> EVResult.forBetOrRaise(PlayerAction.RAISE, potSize, amount,
-                equity.equity(), foldEquity);
-            case ALL_IN -> EVResult.forBetOrRaise(PlayerAction.RAISE, potSize, amount,
-                equity.equity(), foldEquity * 0.7);
-        };
-    }
-
-
-
-
-    public GTORecommendationDto getGTORecommendation(List<Card> heroHand,
-                                                   List<Card> communityCards,
-                                                   int potSize, int betToCall,
-                                                   Position position,
-                                                   HandRange villainRange) {
-
-        EquityResult equityResult = calculateEquityQuick(heroHand, communityCards, villainRange);
-        double equity = equityResult.equity();
-
-
-        double potOdds = betToCall > 0 ?
-            (double) betToCall / (potSize + betToCall) : 0;
-
-
-        HandStrengthCategory handCategory = categorizeHand(equity, heroHand, communityCards);
-
-
-        Map<PlayerAction, EVResult> evs = calculateAllEVs(
-            heroHand, communityCards, potSize, betToCall, villainRange);
-
-
-        boolean inPosition = position.isInPosition();
-        double positionBonus = inPosition ? 0.05 : -0.03;
-
-
-        if (betToCall == 0) {
-            return getUnfacingBetRecommendation(
-                heroHand, communityCards, potSize, equity,
-                handCategory, evs, inPosition
-            );
-        } else {
-            return getFacingBetRecommendation(
-                heroHand, communityCards, potSize, betToCall, equity,
-                potOdds, handCategory, evs, inPosition
-            );
-        }
-    }
-
-
-    private GTORecommendationDto getUnfacingBetRecommendation(
-            List<Card> heroHand, List<Card> communityCards, int potSize,
-            double equity, HandStrengthCategory category,
-            Map<PlayerAction, EVResult> evs, boolean inPosition) {
-
-        EVResult betEV = evs.get(PlayerAction.BET);
-        EVResult checkEV = evs.get(PlayerAction.CHECK);
-
-
-        if (equity >= VALUE_BET_THRESHOLD) {
-            int betSize = (int) (potSize * MEDIUM_BET_POT_RATIO);
-            return GTORecommendationDto.valueBet(betSize, equity,
-                betEV != null ? betEV.expectedValue() : 0, potSize);
-        }
-
-
-        if (equity >= 0.45 && equity < VALUE_BET_THRESHOLD) {
-            if (inPosition) {
-
-                int betSize = (int) (potSize * SMALL_BET_POT_RATIO);
-                return GTORecommendationDto.valueBet(betSize, equity,
-                    betEV != null ? betEV.expectedValue() : 0, potSize);
-            }
-            return GTORecommendationDto.check(equity,
-                "Medium strength hand. Check for pot control out of position.");
-        }
-
-
-        if (equity < BLUFF_THRESHOLD && hasBluffingPotential(heroHand, communityCards)) {
-            double foldEquity = estimateFoldEquity(heroHand, communityCards, potSize, 0);
-            int betSize = (int) (potSize * MEDIUM_BET_POT_RATIO);
-            return GTORecommendationDto.bluff(betSize, foldEquity,
-                betEV != null ? betEV.expectedValue() : 0, potSize);
-        }
-
-
-        return GTORecommendationDto.check(equity, "Check with marginal holdings.");
-    }
-
-
-    private GTORecommendationDto getFacingBetRecommendation(
-            List<Card> heroHand, List<Card> communityCards, int potSize,
-            int betToCall, double equity, double potOdds,
-            HandStrengthCategory category, Map<PlayerAction, EVResult> evs,
-            boolean inPosition) {
-
-        EVResult callEV = evs.get(PlayerAction.CALL);
-        EVResult raiseEV = evs.get(PlayerAction.RAISE);
-        EVResult foldEV = evs.get(PlayerAction.FOLD);
-
-
-        if (equity >= 0.70) {
-            int raiseSize = (int) (betToCall * 2.5);
-            return GTORecommendationDto.valueRaise(raiseSize, equity,
-                raiseEV != null ? raiseEV.expectedValue() : 0, betToCall);
-        }
-
-
-        if (equity > potOdds + CALL_THRESHOLD_MODIFIER) {
-            return GTORecommendationDto.call(equity,
-                callEV != null ? callEV.expectedValue() : 0, potOdds);
-        }
-
-
-        if (equity > potOdds - CALL_THRESHOLD_MODIFIER &&
-            hasImpliedOdds(heroHand, communityCards)) {
-            return GTORecommendationDto.call(equity,
-                callEV != null ? callEV.expectedValue() : 0, potOdds);
-        }
-
-
-        return GTORecommendationDto.fold(equity, potOdds);
-    }
-
-
-
-
-    public HandAnalysisDto analyzeHand(HandHistory handHistory, String playerName) {
-        logger.info("Analyzing hand {} for player {}",
-            handHistory.getId(), playerName);
-
-
-        HandHistory.HandHistoryPlayer playerData = handHistory.getPlayers().stream()
-            .filter(p -> p.getPlayerName().equals(playerName))
-            .findFirst()
-            .orElseThrow(() -> new IllegalArgumentException(
-                "Player " + playerName + " not found in hand history"));
-
-        List<Card> heroHand = reconstructHoleCards(playerData);
-
-
-        Map<GamePhase, StreetAnalysis> streetAnalyses = new EnumMap<>(GamePhase.class);
-        List<DecisionAnalysis> keyDecisions = new ArrayList<>();
-        List<String> suggestions = new ArrayList<>();
-        double totalEvDiff = 0;
-
-
-        Map<String, List<HandHistory.ActionRecord>> actionsByPhase =
-            handHistory.getActions().stream()
-                .collect(Collectors.groupingBy(HandHistory.ActionRecord::phase));
-
-
-        List<Card> runningBoard = new ArrayList<>();
-        int runningPot = handHistory.getSmallBlind() + handHistory.getBigBlind();
-
-        for (GamePhase phase : List.of(GamePhase.PRE_FLOP, GamePhase.FLOP,
-                                        GamePhase.TURN, GamePhase.RIVER)) {
-            List<HandHistory.ActionRecord> streetActions =
-                actionsByPhase.getOrDefault(phase.name(), List.of());
-
-
-            if (phase == GamePhase.FLOP && handHistory.getBoard().size() >= 3) {
-                for (int i = 0; i < 3; i++) {
-                    runningBoard.add(reconstructCard(handHistory.getBoard().get(i)));
-                }
-            } else if (phase == GamePhase.TURN && handHistory.getBoard().size() >= 4) {
-                runningBoard.add(reconstructCard(handHistory.getBoard().get(3)));
-            } else if (phase == GamePhase.RIVER && handHistory.getBoard().size() >= 5) {
-                runningBoard.add(reconstructCard(handHistory.getBoard().get(4)));
-            }
-
-
-            HandRange villainRange = HandRange.buttonOpen();
-            double startEquity = runningBoard.isEmpty() ?
-                calculatePreFlopEquity(heroHand) :
-                calculateEquityQuick(heroHand, runningBoard, villainRange).equity();
-
-
-            List<ActionAnalysis> actionAnalyses = new ArrayList<>();
-            for (HandHistory.ActionRecord action : streetActions) {
-                if (!action.playerName().equals(playerName)) continue;
-
-                ActionAnalysis analysis = analyzeAction(
-                    action, heroHand, runningBoard, runningPot, villainRange);
-                actionAnalyses.add(analysis);
-
-
-                if (analysis.evLost() > 3) {
-                    keyDecisions.add(createDecisionAnalysis(
-                        phase, action, heroHand, runningBoard, runningPot, villainRange));
-                    totalEvDiff += analysis.evLost();
-                }
-
-
-                runningPot += action.amount();
-            }
-
-            double endEquity = runningBoard.isEmpty() ? startEquity :
-                calculateEquityQuick(heroHand, runningBoard, villainRange).equity();
-
-            streetAnalyses.put(phase, new StreetAnalysis(
-                phase, startEquity, endEquity, runningPot - runningPot, runningPot,
-                describeBoardTexture(runningBoard), actionAnalyses,
-                summarizeStreet(actionAnalyses)
-            ));
-        }
-
-
-        suggestions.addAll(generateSuggestions(keyDecisions));
-
-
-        OverallAssessment assessment = determineAssessment(totalEvDiff, keyDecisions.size());
-
-        return HandAnalysisDto.builder()
-            .handHistoryId(handHistory.getId())
-            .playerName(playerName)
-            .handSummary(generateHandSummary(handHistory, playerName))
-            .overallAssessment(assessment)
-            .evDifference(totalEvDiff)
-            .streetAnalyses(streetAnalyses)
-            .keyDecisions(keyDecisions)
-            .suggestions(suggestions)
-            .studyTopics(generateStudyTopics(keyDecisions))
-            .build();
-    }
-
-
-
-    private List<Card> createRemainingDeck(Set<Card> usedCards) {
-        List<Card> deck = new ArrayList<>();
-        for (Suit suit : Suit.values()) {
-            for (Value value : Value.values()) {
-                Card card = new Card(suit, value);
-                if (!containsCard(usedCards, card)) {
-                    deck.add(card);
-                }
-            }
-        }
-        return deck;
-    }
-
-    private boolean containsCard(Set<Card> cards, Card card) {
-        return cards.stream().anyMatch(c ->
-            c.getSuit() == card.getSuit() && c.getValue() == card.getValue());
-    }
-
-    private HandStrengthCategory categorizeHand(double equity, List<Card> heroHand,
-                                                 List<Card> communityCards) {
-        if (equity >= 0.70) return HandStrengthCategory.VALUE_HEAVY;
-        if (equity >= 0.50) return HandStrengthCategory.MEDIUM_STRENGTH;
-        if (hasDrawingPotential(heroHand, communityCards)) return HandStrengthCategory.DRAWING;
-        if (hasBluffingPotential(heroHand, communityCards)) return HandStrengthCategory.BLUFF_CANDIDATE;
-        return HandStrengthCategory.TRASH;
-    }
-
-    private boolean hasDrawingPotential(List<Card> heroHand, List<Card> communityCards) {
-        if (communityCards == null || communityCards.isEmpty()) return false;
-
-        List<Card> allCards = new ArrayList<>(heroHand);
-        allCards.addAll(communityCards);
-
-
-        Map<Suit, Long> suitCounts = allCards.stream()
-            .collect(Collectors.groupingBy(Card::getSuit, Collectors.counting()));
-        if (suitCounts.values().stream().anyMatch(c -> c >= 4)) return true;
-
-
-        List<Integer> values = allCards.stream()
-            .map(c -> c.getValue().ordinal())
-            .sorted()
-            .distinct()
-            .toList();
-
-        for (int i = 0; i < values.size() - 3; i++) {
-            if (values.get(i + 3) - values.get(i) <= 4) return true;
-        }
-
-        return false;
-    }
-
-    private boolean hasBluffingPotential(List<Card> heroHand, List<Card> communityCards) {
-
-        if (heroHand == null || heroHand.size() < 2) return false;
-
-
-        boolean hasHighCard = heroHand.stream()
-            .anyMatch(c -> c.getValue().ordinal() >= Value.JACK.ordinal());
-
-
-        boolean isSuited = heroHand.get(0).getSuit() == heroHand.get(1).getSuit();
-
-        return hasHighCard || isSuited;
-    }
-
-    private boolean hasImpliedOdds(List<Card> heroHand, List<Card> communityCards) {
-
-        return hasDrawingPotential(heroHand, communityCards);
-    }
-
-    private double estimateFoldEquity(List<Card> heroHand, List<Card> communityCards,
-                                      int potSize, int betSize) {
-
-        double baseFoldEquity = 0.30;
-
-
-        if (betSize > 0 && potSize > 0) {
-            double betToPotRatio = (double) betSize / potSize;
-            if (betToPotRatio >= 1.0) baseFoldEquity += 0.15;
-            else if (betToPotRatio >= 0.66) baseFoldEquity += 0.10;
-            else if (betToPotRatio >= 0.33) baseFoldEquity += 0.05;
-        }
-
-
-        if (communityCards != null && !communityCards.isEmpty()) {
-            if (hasFlushPossible(communityCards)) baseFoldEquity += 0.05;
-            if (hasStraightPossible(communityCards)) baseFoldEquity += 0.05;
-        }
-
-        return Math.min(0.70, baseFoldEquity);
-    }
-
-    private boolean hasFlushPossible(List<Card> communityCards) {
-        Map<Suit, Long> suitCounts = communityCards.stream()
-            .collect(Collectors.groupingBy(Card::getSuit, Collectors.counting()));
-        return suitCounts.values().stream().anyMatch(c -> c >= 3);
-    }
-
-    private boolean hasStraightPossible(List<Card> communityCards) {
-        List<Integer> values = communityCards.stream()
-            .map(c -> c.getValue().ordinal())
-            .sorted()
-            .distinct()
-            .toList();
-
-        for (int i = 0; i < values.size() - 2; i++) {
-            if (values.get(i + 2) - values.get(i) <= 4) return true;
-        }
-        return false;
-    }
-
-    private double calculatePreFlopEquity(List<Card> heroHand) {
-
-        if (heroHand == null || heroHand.size() < 2) return 0.5;
-
-        Value v1 = heroHand.get(0).getValue();
-        Value v2 = heroHand.get(1).getValue();
-        boolean suited = heroHand.get(0).getSuit() == heroHand.get(1).getSuit();
-        boolean isPair = v1 == v2;
-
-        int high = Math.max(v1.ordinal(), v2.ordinal());
-        int low = Math.min(v1.ordinal(), v2.ordinal());
-
-        double baseEquity;
-        if (isPair) {
-            baseEquity = 0.50 + high * 0.025;
-        } else if (high >= Value.ACE.ordinal() && low >= Value.TEN.ordinal()) {
-            baseEquity = 0.55 + (high + low) * 0.01;
-        } else if (high >= Value.KING.ordinal()) {
-            baseEquity = 0.45 + high * 0.015;
-        } else {
-            baseEquity = 0.35 + (high + low) * 0.008;
-        }
-
-        if (suited) baseEquity += 0.04;
-
-        return Math.min(0.85, Math.max(0.25, baseEquity));
-    }
-
-    private List<Card> reconstructHoleCards(HandHistory.HandHistoryPlayer playerData) {
-        List<Card> cards = new ArrayList<>();
-        if (playerData.getHoleCard1Suit() != null && playerData.getHoleCard1Value() != null) {
-            cards.add(new Card(
-                Suit.valueOf(playerData.getHoleCard1Suit()),
-                Value.valueOf(playerData.getHoleCard1Value())
-            ));
-        }
-        if (playerData.getHoleCard2Suit() != null && playerData.getHoleCard2Value() != null) {
-            cards.add(new Card(
-                Suit.valueOf(playerData.getHoleCard2Suit()),
-                Value.valueOf(playerData.getHoleCard2Value())
-            ));
+        Set<Card> cards = new HashSet<>(heroHand);
+        cards.addAll(board);
+        if (cards.size() < heroHand.size() + board.size()) {
+            throw new IllegalArgumentException("Every card can be there only once");
         }
         return cards;
     }
 
-    private Card reconstructCard(HandHistory.CardRecord record) {
-        return new Card(Suit.valueOf(record.suit()), Value.valueOf(record.value()));
+    private static List<Card> getOtherCards(Set<Card> usedCards) {
+        return Stream.of(Suit.values())
+                .flatMap(suit -> Stream.of(Value.values()).map(value -> new Card(suit, value)))
+                .filter(card -> !usedCards.contains(card))
+                .toList();
     }
 
-    private ActionAnalysis analyzeAction(HandHistory.ActionRecord action,
-                                         List<Card> heroHand, List<Card> board,
-                                         int potSize, HandRange villainRange) {
-        PlayerAction playerAction = PlayerAction.valueOf(action.action());
-
-        EVResult actualEV = calculateEV(playerAction, heroHand, board,
-            potSize, action.amount(), villainRange);
-
-
-        Map<PlayerAction, EVResult> allEVs = calculateAllEVs(
-            heroHand, board, potSize, action.amount(), villainRange);
-
-        EVResult optimalEV = allEVs.values().stream()
-            .max(Comparator.comparingDouble(EVResult::expectedValue))
-            .orElse(actualEV);
-
-        String optimalAction = allEVs.entrySet().stream()
-            .max(Comparator.comparingDouble(e -> e.getValue().expectedValue()))
-            .map(e -> e.getKey().name())
-            .orElse(playerAction.name());
-
-        double evLost = optimalEV.expectedValue() - actualEV.expectedValue();
-        ActionAssessment assessment = ActionAssessment.fromEVLoss(evLost, potSize);
-
-        return new ActionAnalysis(
-            action.action(),
-            action.amount(),
-            actualEV.actualEquity(),
-            actualEV.expectedValue(),
-            optimalEV.expectedValue(),
-            optimalAction,
-            assessment,
-            generateActionReasoning(playerAction, actualEV, optimalEV)
-        );
-    }
-
-    private DecisionAnalysis createDecisionAnalysis(GamePhase phase,
-                                                     HandHistory.ActionRecord action,
-                                                     List<Card> heroHand,
-                                                     List<Card> board,
-                                                     int potSize,
-                                                     HandRange villainRange) {
-        EquityResult equity = calculateEquityQuick(heroHand, board, villainRange);
-        Map<PlayerAction, EVResult> evs = calculateAllEVs(
-            heroHand, board, potSize, action.amount(), villainRange);
-
-        Position position = Position.calculate(0, 0, 6);
-        GTORecommendationDto gto = getGTORecommendation(
-            heroHand, board, potSize, action.amount(), position, villainRange);
-
-        String optimalAction = evs.entrySet().stream()
-            .max(Comparator.comparingDouble(e -> e.getValue().expectedValue()))
-            .map(e -> e.getKey().name())
-            .orElse(action.action());
-
-        EVResult actualEV = evs.get(PlayerAction.valueOf(action.action()));
-        EVResult optimalEV = evs.values().stream()
-            .max(Comparator.comparingDouble(EVResult::expectedValue))
-            .orElse(actualEV);
-
-        double evDiff = actualEV != null && optimalEV != null ?
-            optimalEV.expectedValue() - actualEV.expectedValue() : 0;
-
-        return new DecisionAnalysis(
-            phase,
-            describeSituation(phase, board, potSize),
-            action.action(),
-            optimalAction,
-            evDiff,
-            equity,
-            new ArrayList<>(evs.values()),
-            gto,
-            generateDetailedExplanation(action.action(), optimalAction, evDiff)
-        );
-    }
-
-    private String generateActionReasoning(PlayerAction action, EVResult actual, EVResult optimal) {
-        if (actual.expectedValue() >= optimal.expectedValue() - 1) {
-            return "Correct play";
+    /** @return fewer hands than asked for if a card came up twice */
+    private static List<List<Card>> dealHands(List<List<Card>> range, int count, Set<Card> dealtCards) {
+        List<List<Card>> hands = new ArrayList<>(count);
+        while (hands.size() < count) {
+            List<Card> hand = pickRandom(range);
+            if (dealtCards.contains(hand.get(0)) || dealtCards.contains(hand.get(1))) {
+                break;
+            }
+            dealtCards.addAll(hand);
+            hands.add(hand);
         }
-        return String.format("Optimal: %s would have been %.1f chips better",
-            optimal.action(), optimal.expectedValue() - actual.expectedValue());
+        return hands;
     }
 
-    private String describeSituation(GamePhase phase, List<Card> board, int potSize) {
-        return String.format("%s with %d chip pot%s",
-            phase.name(),
-            potSize,
-            board.isEmpty() ? "" : " on " + describeBoardTexture(board));
-    }
-
-    private String describeBoardTexture(List<Card> board) {
-        if (board == null || board.isEmpty()) return "pre-flop";
-
-        StringBuilder sb = new StringBuilder();
-
-
-        sb.append(board.stream()
-            .map(c -> c.getValue().name().charAt(0) + c.getSuit().name().substring(0, 1).toLowerCase())
-            .collect(Collectors.joining(" ")));
-
-
-        if (hasFlushPossible(board)) sb.append(" (flush possible)");
-        if (hasStraightPossible(board)) sb.append(" (straight possible)");
-
-        return sb.toString();
-    }
-
-    private String generateDetailedExplanation(String actual, String optimal, double evDiff) {
-        if (evDiff < 2) {
-            return "Close decision, marginal difference.";
-        }
-        return String.format("Playing %s instead of %s cost approximately %.1f chips in EV.",
-            actual, optimal, evDiff);
-    }
-
-    private List<String> generateSuggestions(List<DecisionAnalysis> keyDecisions) {
-        List<String> suggestions = new ArrayList<>();
-
-        for (DecisionAnalysis decision : keyDecisions) {
-            if (decision.evDifference() > 10) {
-                suggestions.add(String.format(
-                    "On %s: Consider %s instead of %s",
-                    decision.phase(),
-                    decision.optimalAction(),
-                    decision.actualAction()
-                ));
+    private static List<Card> dealBoard(List<Card> board, List<Card> deck, Set<Card> dealtCards) {
+        List<Card> fullBoard = new ArrayList<>(board);
+        while (fullBoard.size() < BOARD_SIZE) {
+            Card card = pickRandom(deck);
+            if (dealtCards.add(card)) {
+                fullBoard.add(card);
             }
         }
-
-        if (suggestions.isEmpty()) {
-            suggestions.add("Solid play overall. Keep studying position and pot odds.");
-        }
-
-        return suggestions;
+        return fullBoard;
     }
 
-    private List<String> generateStudyTopics(List<DecisionAnalysis> keyDecisions) {
-        Set<String> topics = new HashSet<>();
+    private static <T> T pickRandom(List<T> items) {
+        return items.get(ThreadLocalRandom.current().nextInt(items.size()));
+    }
 
+    // ---- The value of the possible actions ----
+
+    public Map<PlayerAction, EVResult> calculateAllEVs(List<Card> heroHand, List<Card> communityCards,
+                                                       int potSize, int betToCall, HandRange villainRange) {
+        return getOptions(createSpot(heroHand, communityCards, potSize, betToCall, villainRange));
+    }
+
+    private Spot createSpot(List<Card> heroHand, List<Card> communityCards, int potSize, int betToCall,
+                            HandRange villainRange) {
+        List<Card> board = communityCards == null ? List.of() : communityCards;
+        return new Spot(heroHand, board, potSize, betToCall, Integer.MAX_VALUE, 1,
+                calculateEquityQuick(heroHand, board, villainRange));
+    }
+
+    private static Map<PlayerAction, EVResult> getOptions(Spot spot) {
+        Map<PlayerAction, EVResult> options = new EnumMap<>(PlayerAction.class);
+        options.put(PlayerAction.FOLD, EVResult.forFold(spot.pot(), spot.equity()));
+        if (spot.toCall() == 0) {
+            options.put(PlayerAction.CHECK, EVResult.forCheck(spot.pot(), spot.equity()));
+            int bet = Math.min(spot.stack(), Math.max(1, (int) (spot.pot() * MEDIUM_BET)));
+            options.put(PlayerAction.BET, evaluate(PlayerAction.BET, bet, spot));
+        } else {
+            options.put(PlayerAction.CALL, evaluate(PlayerAction.CALL, spot.toCall(), spot));
+            int raise = Math.min(spot.stack(), (int) (spot.toCall() * RAISE_FACTOR));
+            if (raise > spot.toCall()) {
+                options.put(PlayerAction.RAISE, evaluate(PlayerAction.RAISE, raise, spot));
+            }
+        }
+        return options;
+    }
+
+    /** @param amount the chips that the action costs */
+    private static EVResult evaluate(PlayerAction action, int amount, Spot spot) {
+        return switch (action) {
+            case FOLD -> EVResult.forFold(spot.pot(), spot.equity());
+            case CHECK -> EVResult.forCheck(spot.pot(), spot.equity());
+            case CALL -> EVResult.forCall(spot.pot(), amount, spot.equity());
+            case BET, RAISE, ALL_IN -> {
+                if (amount <= spot.toCall()) {
+                    yield EVResult.forCall(spot.pot(), amount, spot.equity());
+                }
+                double foldEquity = estimateFoldEquity(spot, amount - spot.toCall());
+                yield spot.toCall() == 0
+                        ? EVResult.forBet(spot.pot(), amount, spot.equity(), foldEquity)
+                        : EVResult.forRaise(spot.pot(), spot.toCall(), amount, spot.equity(), foldEquity);
+            }
+        };
+    }
+
+    /** Big bets and dangerous boards make opponents fold, and all of them have to. */
+    private static double estimateFoldEquity(Spot spot, int bet) {
+        double potShare = (double) bet / Math.max(1, spot.pot());
+        double foldEquity = 0.30;
+        if (potShare >= 1) {
+            foldEquity += 0.15;
+        } else if (potShare >= 0.6) {
+            foldEquity += 0.10;
+        } else if (potShare >= 0.3) {
+            foldEquity += 0.05;
+        }
+        if (isFlushPossible(spot.board())) {
+            foldEquity += 0.05;
+        }
+        if (isStraightPossible(spot.board())) {
+            foldEquity += 0.05;
+        }
+        return Math.pow(foldEquity, spot.opponents());
+    }
+
+    // ---- Recommendations ----
+
+    public GTORecommendationDto getGTORecommendation(List<Card> heroHand, List<Card> communityCards,
+                                                     int potSize, int betToCall, Position position,
+                                                     HandRange villainRange) {
+        return recommend(createSpot(heroHand, communityCards, potSize, betToCall, villainRange), position);
+    }
+
+    private static GTORecommendationDto recommend(Spot spot, Position position) {
+        return spot.toCall() == 0 ? recommendWithoutBet(spot, position) : recommendAgainstBet(spot, position);
+    }
+
+    private static GTORecommendationDto recommendWithoutBet(Spot spot, Position position) {
+        double equity = spot.equity();
+        if (equity >= VALUE_BET_EQUITY) {
+            return recommend(spot, position, betFor(spot, MEDIUM_BET), HandStrengthCategory.VALUE_HEAVY, 0.85,
+                    Map.of(PlayerAction.BET, 0.85, PlayerAction.CHECK, 0.15),
+                    format("Strong hand with %.0f%% equity. Bet for value.", equity * 100),
+                    List.of());
+        }
+        if (equity >= THIN_VALUE_EQUITY && position.isInPosition()) {
+            return recommend(spot, position, betFor(spot, SMALL_BET), HandStrengthCategory.MEDIUM_STRENGTH, 0.65,
+                    Map.of(PlayerAction.BET, 0.60, PlayerAction.CHECK, 0.40),
+                    format("Medium hand with %.0f%% equity. Bet small for thin value.", equity * 100),
+                    List.of("Check more against aggressive opponents"));
+        }
+        if (equity < BLUFF_EQUITY && canBluff(spot.hand())) {
+            return recommend(spot, position, betFor(spot, MEDIUM_BET), HandStrengthCategory.BLUFF_CANDIDATE, 0.55,
+                    Map.of(PlayerAction.BET, 0.55, PlayerAction.CHECK, 0.45),
+                    format("With %.0f%% equity the hand rarely wins at showdown. Bluff.", equity * 100),
+                    List.of("Bluff more against tight opponents", "Don't bluff opponents who always call"));
+        }
+        return recommend(spot, position, EVResult.forCheck(spot.pot(), equity), categorize(spot), 0.65,
+                Map.of(PlayerAction.CHECK, 0.70, PlayerAction.BET, 0.30),
+                format("%.0f%% equity is not enough to bet here. Check and keep the pot small.", equity * 100),
+                List.of("Bet more against opponents who check back weak hands",
+                        "Check more against aggressive opponents"));
+    }
+
+    private static GTORecommendationDto recommendAgainstBet(Spot spot, Position position) {
+        double equity = spot.equity();
+        double potOdds = spot.potOdds();
+        EVResult raise = getOptions(spot).get(PlayerAction.RAISE);
+        if (equity >= VALUE_RAISE_EQUITY && raise != null) {
+            return recommend(spot, position, raise, HandStrengthCategory.VALUE_HEAVY, 0.80,
+                    Map.of(PlayerAction.RAISE, 0.80, PlayerAction.CALL, 0.20),
+                    format("Strong hand with %.0f%% equity. Raise for value.", equity * 100),
+                    List.of());
+        }
+        boolean goodPrice = equity > potOdds + CALL_MARGIN;
+        if (goodPrice || equity > potOdds - CALL_MARGIN && hasDraw(spot.hand(), spot.board())) {
+            return recommend(spot, position, EVResult.forCall(spot.pot(), spot.toCall(), equity), categorize(spot),
+                    goodPrice ? 0.70 : 0.50,
+                    goodPrice
+                            ? Map.of(PlayerAction.CALL, 0.75, PlayerAction.FOLD, 0.25)
+                            : Map.of(PlayerAction.CALL, 0.55, PlayerAction.FOLD, 0.45),
+                    format(goodPrice
+                            ? "A call needs %.0f%% equity and there is %.0f%%."
+                            : "A call needs %.0f%% equity and there is %.0f%%, but the draw can win more later.",
+                            potOdds * 100, equity * 100),
+                    List.of("Call less against passive opponents, their bets are strong",
+                            "Call more against aggressive opponents"));
+        }
+        return recommend(spot, position, EVResult.forFold(spot.pot(), equity), categorize(spot), 0.85,
+                Map.of(PlayerAction.FOLD, 0.90, PlayerAction.CALL, 0.10),
+                format("A call needs %.0f%% equity and there is only %.0f%%. Fold.", potOdds * 100, equity * 100),
+                List.of());
+    }
+
+    private static EVResult betFor(Spot spot, double potShare) {
+        int bet = Math.min(spot.stack(), Math.max(1, (int) (spot.pot() * potShare)));
+        return evaluate(PlayerAction.BET, bet, spot);
+    }
+
+    private static GTORecommendationDto recommend(Spot spot, Position position, EVResult choice,
+                                                  HandStrengthCategory category, double confidence,
+                                                  Map<PlayerAction, Double> mixedStrategy, String reasoning,
+                                                  List<String> adjustments) {
+        List<ActionAlternative> alternatives = bestFirst(getOptions(spot).values().stream()
+                .filter(option -> option.action() != choice.action()))
+                .map(option -> new ActionAlternative(
+                        option.action(), option.amountRequired(), option.expectedValue(), option.explanation()))
+                .toList();
+        boolean bets = choice.action() == PlayerAction.BET || choice.action() == PlayerAction.RAISE;
+        return new GTORecommendationDto(choice.action(), bets ? choice.amountRequired() : 0, mixedStrategy, category,
+                reasoning, choice.expectedValue(), confidence, alternatives, adjustments,
+                position.isInPosition()
+                        ? "You act after most opponents. Bet thinner and bluff more often."
+                        : "Most opponents act after you. Play fewer hands and keep the pot small.");
+    }
+
+    private static Stream<EVResult> bestFirst(Stream<EVResult> options) {
+        return options.sorted(Comparator.comparingDouble(EVResult::expectedValue).reversed());
+    }
+
+    private static HandStrengthCategory categorize(Spot spot) {
+        if (spot.equity() >= VALUE_RAISE_EQUITY) {
+            return HandStrengthCategory.VALUE_HEAVY;
+        }
+        if (spot.equity() >= THIN_VALUE_EQUITY) {
+            return HandStrengthCategory.MEDIUM_STRENGTH;
+        }
+        if (hasDraw(spot.hand(), spot.board())) {
+            return HandStrengthCategory.DRAWING;
+        }
+        return canBluff(spot.hand()) ? HandStrengthCategory.BLUFF_CANDIDATE : HandStrengthCategory.TRASH;
+    }
+
+    private static boolean canBluff(List<Card> hand) {
+        return hand.stream().anyMatch(card -> card.getValue().compareTo(Value.JACK) >= 0)
+                || hand.get(0).getSuit() == hand.get(1).getSuit();
+    }
+
+    // ---- Boards ----
+
+    /** Whether one more card can complete a flush or a straight that uses the hole cards. */
+    private static boolean hasDraw(List<Card> hand, List<Card> board) {
+        if (board.size() < 3 || board.size() == BOARD_SIZE) {
+            return false;
+        }
+        boolean flushDraw = hand.stream().anyMatch(card -> countSuit(hand, card.getSuit())
+                + countSuit(board, card.getSuit()) >= 4);
+        int boardValues = toBits(board);
+        int ownValues = toBits(hand) & ~boardValues;
+        return flushDraw || straights().anyMatch(straight -> (ownValues & straight) != 0
+                && Integer.bitCount((ownValues | boardValues) & straight) >= 4);
+    }
+
+    private static boolean isFlushPossible(List<Card> board) {
+        return Stream.of(Suit.values()).anyMatch(suit -> countSuit(board, suit) >= 3);
+    }
+
+    private static boolean isStraightPossible(List<Card> board) {
+        int values = toBits(board);
+        return straights().anyMatch(straight -> Integer.bitCount(values & straight) >= 3);
+    }
+
+    private static long countSuit(List<Card> cards, Suit suit) {
+        return cards.stream().filter(card -> card.getSuit() == suit).count();
+    }
+
+    /** Bits 1 to 13 stand for the values from two to ace. The ace is also bit 0, below the two. */
+    private static int toBits(List<Card> cards) {
+        int bits = 0;
+        for (Card card : cards) {
+            bits |= card.getValue() == Value.ACE ? 1 | 1 << 13 : 1 << card.getValue().ordinal() + 1;
+        }
+        return bits;
+    }
+
+    private static Stream<Integer> straights() {
+        return Stream.iterate(0b11111, straight -> straight << 1).limit(10);
+    }
+
+    private static String describeBoard(List<Card> board) {
+        if (board.isEmpty()) {
+            return "pre-flop";
+        }
+        return String.join(" ", board.stream().map(Card::toNotation).toList())
+                + (isFlushPossible(board) ? " (flush possible)" : "")
+                + (isStraightPossible(board) ? " (straight possible)" : "");
+    }
+
+    // ---- Recorded hands ----
+
+    /**
+     * Compares every decision of a player with the alternatives. The opponents are assumed to hold a wide range.
+     *
+     * @throws IllegalArgumentException if the player was not in the hand
+     */
+    public HandAnalysisDto analyzeHand(HandHistory hand, String playerName) {
+        HandHistoryPlayer hero = hand.getPlayers().stream()
+                .filter(player -> playerName.equals(player.getPlayerName()))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException(
+                        "Player " + playerName + " not found in hand history"));
+        List<Card> heroHand = getHoleCards(hero);
+        Position position = getPosition(hand, hero);
+        HandRange villainRange = HandRange.buttonOpen();
+        Chips chips = new Chips(hand);
+
+        Map<GamePhase, StreetAnalysis> streets = new EnumMap<>(GamePhase.class);
+        List<DecisionAnalysis> keyDecisions = new ArrayList<>();
+        for (GamePhase street : List.of(GamePhase.PRE_FLOP, GamePhase.FLOP, GamePhase.TURN, GamePhase.RIVER)) {
+            int boardSize = street == GamePhase.PRE_FLOP ? 0 : street.ordinal() - GamePhase.FLOP.ordinal() + 3;
+            if (boardSize > hand.getBoard().size() || chips.hasFolded(hero)) {
+                break;
+            }
+            List<Card> board = hand.getBoard().stream()
+                    .limit(boardSize)
+                    .map(card -> new Card(Suit.valueOf(card.suit()), Value.valueOf(card.value())))
+                    .toList();
+            if (street != GamePhase.PRE_FLOP) {
+                chips.startStreet();
+            }
+
+            Map<Integer, EquityResult> equities = new HashMap<>();
+            IntFunction<EquityResult> equityAgainst = opponents -> equities.computeIfAbsent(opponents, count ->
+                    calculateEquity(heroHand, board, villainRange, count, QUICK_SIMULATIONS));
+
+            int potAtStart = chips.getPot();
+            int opponentsAtStart = chips.countOpponents(hero);
+            List<ActionAnalysis> actions = new ArrayList<>();
+            for (int i = 0; i < hand.getActions().size(); i++) {
+                ActionRecord action = hand.getActions().get(i);
+                if (!street.name().equals(action.phase())) {
+                    continue;
+                }
+                if (hero.getPlayerId().equals(action.playerId()) && !action.isBlind()) {
+                    int opponents = chips.countOpponents(hero);
+                    Spot spot = new Spot(heroHand, board, chips.getPotFor(hero), chips.getToCall(hero),
+                            chips.getStack(hero), opponents, equityAgainst.apply(opponents));
+                    ActionAnalysis analysis = analyzeAction(i, action, spot);
+                    actions.add(analysis);
+                    if (analysis.assessment().compareTo(ActionAssessment.QUESTIONABLE) >= 0) {
+                        keyDecisions.add(explainDecision(street, analysis, spot, position));
+                    }
+                }
+                chips.apply(action);
+            }
+
+            streets.put(street, new StreetAnalysis(street,
+                    equityAgainst.apply(opponentsAtStart).equity(),
+                    equityAgainst.apply(chips.countOpponents(hero)).equity(),
+                    potAtStart, chips.getPot(), describeBoard(board), actions, summarize(actions)));
+        }
+
+        double evLost = streets.values().stream()
+                .flatMap(street -> street.actions().stream())
+                .mapToDouble(ActionAnalysis::evLost)
+                .sum();
+        return new HandAnalysisDto(hand.getId(), playerName, summarize(hand, hero),
+                assess(evLost / Math.max(1, hand.getBigBlind()), keyDecisions.size()),
+                evLost, streets, keyDecisions, suggest(keyDecisions), getStudyTopics(keyDecisions));
+    }
+
+    private static List<Card> getHoleCards(HandHistoryPlayer player) {
+        if (player.getHoleCard1Suit() == null || player.getHoleCard2Suit() == null) {
+            throw new IllegalArgumentException("The cards of " + player.getPlayerName() + " were not recorded");
+        }
+        return List.of(
+                new Card(Suit.valueOf(player.getHoleCard1Suit()), Value.valueOf(player.getHoleCard1Value())),
+                new Card(Suit.valueOf(player.getHoleCard2Suit()), Value.valueOf(player.getHoleCard2Value())));
+    }
+
+    private static Position getPosition(HandHistory hand, HandHistoryPlayer hero) {
+        int seat = hand.getPlayers().indexOf(hero);
+        int players = hand.getPlayers().size();
+        return players < 2
+                ? new Position(seat, PositionType.DEALER)
+                : Position.calculate(seat, hand.getDealerPosition(), players);
+    }
+
+    private static ActionAnalysis analyzeAction(int index, ActionRecord action, Spot spot) {
+        EVResult actual = evaluate(PlayerAction.valueOf(action.action()), action.amount(), spot);
+        List<EVResult> options = bestFirst(getOptions(spot).values().stream()).toList();
+        EVResult best = options.getFirst().expectedValue() > actual.expectedValue() ? options.getFirst() : actual;
+
+        double evLost = best.expectedValue() - actual.expectedValue();
+        ActionAssessment assessment = ActionAssessment.fromEVLoss(evLost, spot.pot());
+        String reasoning = assessment == ActionAssessment.OPTIMAL
+                ? "Correct play"
+                : format("%s was worth %.1f chips more", best.action(), evLost);
+        return new ActionAnalysis(index, action.action(), action.amount(), spot.equity(), spot.potOdds(),
+                actual.expectedValue(), best.expectedValue(), best.action().name(), assessment, reasoning, options);
+    }
+
+    private static DecisionAnalysis explainDecision(GamePhase street, ActionAnalysis action, Spot spot,
+                                                    Position position) {
+        return new DecisionAnalysis(street,
+                format("%s with a pot of %d: %s", getName(street), spot.pot(), describeBoard(spot.board())),
+                action.action(), action.optimalAction(), action.evLost(), spot.equityResult(), action.options(),
+                recommend(spot, position),
+                format("%s instead of %s cost about %.1f chips.",
+                        action.action(), action.optimalAction(), action.evLost()));
+    }
+
+    private static String getName(GamePhase street) {
+        return street == GamePhase.PRE_FLOP ? "Pre-flop"
+                : street.name().charAt(0) + street.name().substring(1).toLowerCase(Locale.ROOT);
+    }
+
+    private static String summarize(List<ActionAnalysis> actions) {
+        long good = actions.stream().filter(ActionAnalysis::wasOptimal).count();
+        return actions.isEmpty() ? "No actions" : good + "/" + actions.size() + " optimal decisions";
+    }
+
+    private static String summarize(HandHistory hand, HandHistoryPlayer hero) {
+        boolean won = hero.getChipsWon() != null
+                ? hero.getChipsWon() > 0
+                : hero.getPlayerName().equals(hand.getWinnerName());
+        String winningHand = hand.getWinningHandDescription();
+        return format("Hand #%d: %s%s. Final pot: %d chips.", hand.getHandNumber(), won ? "Won" : "Lost",
+                winningHand == null ? "" : " (" + winningHand + ")", hand.getFinalPot());
+    }
+
+    private static OverallAssessment assess(double bigBlindsLost, int keyDecisions) {
+        if (bigBlindsLost < 0.5 && keyDecisions == 0) {
+            return OverallAssessment.OPTIMAL;
+        }
+        if (bigBlindsLost < 1.5 && keyDecisions <= 1) {
+            return OverallAssessment.GOOD;
+        }
+        if (bigBlindsLost < 3) {
+            return OverallAssessment.MIXED;
+        }
+        return bigBlindsLost < 5 ? OverallAssessment.POOR : OverallAssessment.COSTLY;
+    }
+
+    private static List<String> suggest(List<DecisionAnalysis> keyDecisions) {
+        if (keyDecisions.isEmpty()) {
+            return List.of("Solid play overall. Keep studying position and pot odds.");
+        }
+        return keyDecisions.stream()
+                .filter(decision -> !decision.actualAction().equals(decision.optimalAction()))
+                .map(decision -> format("%s: consider %s instead of %s",
+                        getName(decision.phase()), decision.optimalAction(), decision.actualAction()))
+                .distinct()
+                .toList();
+    }
+
+    private static List<String> getStudyTopics(List<DecisionAnalysis> keyDecisions) {
+        Set<String> topics = new LinkedHashSet<>();
         for (DecisionAnalysis decision : keyDecisions) {
             if (decision.phase() == GamePhase.PRE_FLOP) {
                 topics.add("Pre-flop hand selection and position");
             }
-            if (decision.actualAction().equals("CALL") &&
-                decision.optimalAction().equals("FOLD")) {
-                topics.add("Pot odds and equity calculations");
+            if (decision.actualAction().equals(PlayerAction.CALL.name())
+                    && decision.optimalAction().equals(PlayerAction.FOLD.name())) {
+                topics.add("Pot odds and equity");
             }
-            if (decision.actualAction().equals("FOLD") &&
-                !decision.optimalAction().equals("FOLD")) {
-                topics.add("Recognizing value betting opportunities");
+            if (decision.actualAction().equals(PlayerAction.FOLD.name())) {
+                topics.add("Defending against bets");
+            }
+            if (decision.actualAction().equals(decision.optimalAction())) {
+                topics.add("Bet sizing");
+            }
+        }
+        return topics.isEmpty() ? List.of("Mixed strategies", "Exploiting typical mistakes") : List.copyOf(topics);
+    }
+
+    private static String format(String text, Object... values) {
+        return String.format(Locale.ROOT, text, values);
+    }
+
+    /**
+     * What a player decides on.
+     *
+     * @param pot       what the player can win, including the bets of this street
+     * @param opponents how many of them have not folded
+     */
+    private record Spot(List<Card> hand, List<Card> board, int pot, int toCall, int stack, int opponents,
+                        EquityResult equityResult) {
+
+        double equity() {
+            return equityResult.equity();
+        }
+
+        double potOdds() {
+            return toCall == 0 ? 0 : (double) toCall / (pot + toCall);
+        }
+    }
+
+    /** Follows the chips through a recorded hand. */
+    private static final class Chips {
+
+        private final Set<UUID> playersInHand = new HashSet<>();
+        private final Map<UUID, Integer> paidInHand = new HashMap<>();
+        private final Map<UUID, Integer> paidOnStreet = new HashMap<>();
+        private final int unrecordedBlinds;
+        private int currentBet;
+
+        Chips(HandHistory hand) {
+            hand.getPlayers().forEach(player -> playersInHand.add(player.getPlayerId()));
+            currentBet = hand.getBigBlind();
+            // In older hands the blinds are not among the actions
+            boolean blindsRecorded = hand.getActions().stream().anyMatch(ActionRecord::isBlind);
+            unrecordedBlinds = blindsRecorded ? 0 : hand.getSmallBlind() + hand.getBigBlind();
+        }
+
+        void startStreet() {
+            paidOnStreet.clear();
+            currentBet = 0;
+        }
+
+        void apply(ActionRecord action) {
+            paidInHand.merge(action.playerId(), action.amount(), Integer::sum);
+            currentBet = Math.max(currentBet, paidOnStreet.merge(action.playerId(), action.amount(), Integer::sum));
+            if (PlayerAction.FOLD.name().equals(action.action())) {
+                playersInHand.remove(action.playerId());
             }
         }
 
-        if (topics.isEmpty()) {
-            topics.add("Advanced GTO concepts");
-            topics.add("Exploitative adjustments");
+        boolean hasFolded(HandHistoryPlayer player) {
+            return !playersInHand.contains(player.getPlayerId());
         }
 
-        return new ArrayList<>(topics);
-    }
+        int countOpponents(HandHistoryPlayer player) {
+            return Math.max(1, hasFolded(player) ? playersInHand.size() : playersInHand.size() - 1);
+        }
 
-    private String summarizeStreet(List<ActionAnalysis> actions) {
-        if (actions.isEmpty()) return "No actions";
+        int getPot() {
+            return unrecordedBlinds + paidInHand.values().stream().mapToInt(Integer::intValue).sum();
+        }
 
-        long optimal = actions.stream().filter(ActionAnalysis::wasOptimal).count();
-        return String.format("%d/%d optimal decisions", optimal, actions.size());
-    }
+        /** What the player can win: from everybody at most as much as the player has to put in. */
+        int getPotFor(HandHistoryPlayer player) {
+            int ownShare = paidInHand.getOrDefault(player.getPlayerId(), 0) + getToCall(player);
+            return unrecordedBlinds + paidInHand.values().stream().mapToInt(paid -> Math.min(paid, ownShare)).sum();
+        }
 
-    private String generateHandSummary(HandHistory history, String playerName) {
-        return String.format(
-            "Hand #%d: %s %s. Final pot: %d chips.",
-            history.getHandNumber(),
-            playerName.equals(history.getWinnerName()) ? "Won" : "Lost",
-            history.getWinningHandDescription() != null ?
-                "with " + history.getWinningHandDescription() : "",
-            history.getFinalPot()
-        );
-    }
+        int getToCall(HandHistoryPlayer player) {
+            int missing = currentBet - paidOnStreet.getOrDefault(player.getPlayerId(), 0);
+            return Math.clamp(missing, 0, getStack(player));
+        }
 
-    private OverallAssessment determineAssessment(double evLoss, int mistakeCount) {
-        if (evLoss < 5 && mistakeCount == 0) return OverallAssessment.OPTIMAL;
-        if (evLoss < 15 && mistakeCount <= 1) return OverallAssessment.GOOD;
-        if (evLoss < 30) return OverallAssessment.MIXED;
-        if (evLoss < 50) return OverallAssessment.POOR;
-        return OverallAssessment.COSTLY;
+        int getStack(HandHistoryPlayer player) {
+            return Math.max(0, player.getStartingChips() - paidInHand.getOrDefault(player.getPlayerId(), 0));
+        }
     }
 }

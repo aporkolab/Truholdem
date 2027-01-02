@@ -3,8 +3,10 @@ package com.truholdem.service;
 import com.truholdem.domain.value.Position;
 import com.truholdem.dto.*;
 import com.truholdem.dto.GTORecommendationDto.HandStrengthCategory;
+import com.truholdem.dto.HandAnalysisDto.ActionAnalysis;
 import com.truholdem.dto.HandAnalysisDto.ActionAssessment;
 import com.truholdem.dto.HandAnalysisDto.OverallAssessment;
+import com.truholdem.dto.HandAnalysisDto.StreetAnalysis;
 import com.truholdem.model.*;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -250,8 +252,7 @@ class HandAnalysisServiceTest {
         @DisplayName("Bet with fold equity should increase EV")
         void betWithFoldEquityIncreasesEV() {
 
-            EVResult betResult = EVResult.forBetOrRaise(
-                PlayerAction.BET, 100, 50, 0.40, 0.50);
+            EVResult betResult = EVResult.forBet(100, 50, 0.40, 0.50);
 
 
             double checkEV = 0.40 * 100;
@@ -437,6 +438,133 @@ class HandAnalysisServiceTest {
 
 
     @Nested
+    @DisplayName("Opponents and impossible cards")
+    class OpponentTests {
+
+        private final List<Card> aces = cards("As", "Ah");
+
+        @Test
+        @DisplayName("More opponents leave less equity")
+        void moreOpponentsLessEquity() {
+            HandRange range = HandRange.buttonOpen();
+
+            double one = handAnalysisService.calculateEquity(aces, List.of(), range, 1).equity();
+            double three = handAnalysisService.calculateEquity(aces, List.of(), range, 3).equity();
+            double eight = handAnalysisService.calculateEquity(aces, List.of(), range, 8, 2000).equity();
+
+            assertThat(one).isBetween(0.80, 0.90);
+            assertThat(three).isBetween(0.58, 0.72);
+            assertThat(eight).isLessThan(three);
+        }
+
+        @Test
+        @DisplayName("A pot shared by three is worth a third")
+        void sharedPot() {
+            List<Card> royalBoard = cards("Ts", "Js", "Qs", "Ks", "As");
+
+            EquityResult result = handAnalysisService.calculateEquity(
+                cards("2h", "3h"), royalBoard, HandRange.fromNotation("77"), 2, 500);
+
+            assertThat(result.tieProbability()).isEqualTo(1.0);
+            assertThat(result.equity()).isCloseTo(1.0 / 3, within(1e-9));
+            assertThat(result.handTypeBreakdown()).containsExactly(Map.entry("ROYAL_FLUSH", 1.0));
+        }
+
+        @Test
+        @DisplayName("The probabilities add up")
+        void probabilitiesAddUp() {
+            EquityResult result = handAnalysisService.calculateEquity(
+                cards("9s", "9h"), List.of(), HandRange.buttonOpen(), 2);
+
+            assertThat(result.winProbability() + result.tieProbability() + result.loseProbability())
+                .isCloseTo(1.0, within(1e-9));
+            assertThat(result.handTypeBreakdown().values().stream().mapToDouble(Double::doubleValue).sum())
+                .isCloseTo(1.0, within(1e-9));
+            assertThat(result.simulationCount()).isEqualTo(10_000);
+        }
+
+        @Test
+        @DisplayName("A range that the known cards rule out is an error and not a sure win")
+        void rangeWithoutPossibleHands() {
+            assertThatIllegalArgumentException().isThrownBy(() -> handAnalysisService.calculateEquity(
+                aces, cards("Ad", "Kc", "2s"), HandRange.fromNotation("AA"), 1));
+        }
+
+        @Test
+        @DisplayName("Two opponents cannot both hold the last two aces")
+        void rangeTooNarrow() {
+            assertThatIllegalArgumentException()
+                .isThrownBy(() -> handAnalysisService.calculateEquity(
+                    aces, List.of(), HandRange.fromNotation("AA"), 2))
+                .withMessageContaining("too narrow");
+        }
+
+        @Test
+        @DisplayName("No card can be there twice and no board is longer than five")
+        void impossibleCards() {
+            HandRange range = HandRange.buttonOpen();
+
+            assertThatIllegalArgumentException().isThrownBy(() -> handAnalysisService.calculateEquity(
+                aces, cards("As", "Kc", "2s"), range, 1));
+            assertThatIllegalArgumentException().isThrownBy(() -> handAnalysisService.calculateEquity(
+                aces, cards("2s", "3s", "4s", "5s", "6s", "7s"), range, 1));
+        }
+    }
+
+    @Nested
+    @DisplayName("The value of a raise")
+    class RaiseTests {
+
+        @Test
+        @DisplayName("If called, the opponent only adds what the raise is above the bet")
+        void raiseThatIsAlwaysCalled() {
+            // 100 in the pot including the bet of 50, raise to 150: the final pot is 100 + 150 + 100
+            EVResult raise = EVResult.forRaise(100, 50, 150, 0.60, 0);
+
+            assertThat(raise.expectedValue()).isCloseTo(0.60 * 350 - 150, within(1e-9));
+            assertThat(raise.breakEvenEquity()).isCloseTo(150.0 / 350, within(1e-9));
+        }
+
+        @Test
+        @DisplayName("The break-even equity is where the expected value is zero")
+        void breakEvenMatchesTheValue() {
+            double breakEven = EVResult.forBet(100, 90, 0.5, 0.3).breakEvenEquity();
+
+            assertThat(breakEven).isPositive();
+            assertThat(EVResult.forBet(100, 90, breakEven, 0.3).expectedValue()).isCloseTo(0, within(1e-9));
+        }
+
+        @Test
+        @DisplayName("Checking is not a call")
+        void checkKeepsItsName() {
+            Map<PlayerAction, EVResult> options = handAnalysisService.calculateAllEVs(
+                cards("As", "Kh"), List.of(), 100, 0, HandRange.buttonOpen());
+
+            assertThat(options).containsOnlyKeys(PlayerAction.FOLD, PlayerAction.CHECK, PlayerAction.BET);
+            options.forEach((action, option) -> assertThat(option.action()).isEqualTo(action));
+        }
+
+        @Test
+        @DisplayName("The alternatives of a recommendation carry the calculated values")
+        void alternativesAreCalculated() {
+            List<Card> hand = cards("3s", "2h");
+            List<Card> flop = cards("Ac", "Kd", "Qh");
+
+            GTORecommendationDto recommendation = handAnalysisService.getGTORecommendation(
+                hand, flop, 100, 100, Position.bigBlind(1), HandRange.premiumRange());
+
+            assertThat(recommendation.primaryAction()).isEqualTo(PlayerAction.FOLD);
+            assertThat(recommendation.handCategory()).isEqualTo(HandStrengthCategory.TRASH);
+            assertThat(recommendation.positionAdvice()).isNotBlank();
+            assertThat(recommendation.alternatives())
+                .extracting(GTORecommendationDto.ActionAlternative::action)
+                .containsExactlyInAnyOrder(PlayerAction.CALL, PlayerAction.RAISE);
+            assertThat(recommendation.alternatives())
+                .allSatisfy(alternative -> assertThat(alternative.expectedValue()).isLessThan(-50));
+        }
+    }
+
+    @Nested
     @DisplayName("Hand Range Tests")
     class HandRangeTests {
 
@@ -578,6 +706,116 @@ class HandAnalysisServiceTest {
             assertThat(analysis.suggestions())
                 .as("Analysis should include improvement suggestions")
                 .isNotEmpty();
+        }
+
+        @Test
+        @DisplayName("Blinds count as chips in the pot, not as decisions")
+        void blindsAreNotDecisions() {
+            RecordedHand hand = new RecordedHand(5, 10)
+                .player("Dealer", 1000, "As", "Ah")
+                .player("Small", 1000, "7c", "2d")
+                .player("Big", 1000, "Kc", "Qc")
+                .action("Small", "SMALL_BLIND", 5, GamePhase.PRE_FLOP)
+                .action("Big", "BIG_BLIND", 10, GamePhase.PRE_FLOP)
+                .action("Dealer", "RAISE", 30, GamePhase.PRE_FLOP)
+                .action("Small", "FOLD", 0, GamePhase.PRE_FLOP)
+                .action("Big", "CALL", 20, GamePhase.PRE_FLOP)
+                .board("2s", "7h", "Jd")
+                .action("Big", "CHECK", 0, GamePhase.FLOP)
+                .action("Dealer", "BET", 40, GamePhase.FLOP)
+                .action("Big", "FOLD", 0, GamePhase.FLOP);
+
+            HandAnalysisDto big = handAnalysisService.analyzeHand(hand.build(), "Big");
+            StreetAnalysis preFlop = big.streetAnalyses().get(GamePhase.PRE_FLOP);
+            StreetAnalysis flop = big.streetAnalyses().get(GamePhase.FLOP);
+
+            assertThat(big.streetAnalyses()).containsOnlyKeys(GamePhase.PRE_FLOP, GamePhase.FLOP);
+            assertThat(preFlop.potAtStart()).isZero();
+            assertThat(preFlop.potAtEnd()).isEqualTo(65);
+            assertThat(preFlop.actions()).singleElement().satisfies(call -> {
+                assertThat(call.action()).isEqualTo("CALL");
+                assertThat(call.actionIndex()).isEqualTo(4);
+                assertThat(call.potOdds()).isCloseTo(20.0 / 65, within(1e-9));
+            });
+            assertThat(flop.potAtStart()).isEqualTo(65);
+            assertThat(flop.potAtEnd()).isEqualTo(105);
+            assertThat(flop.boardTexture()).isEqualTo("2s 7h Jd");
+            assertThat(flop.actions()).extracting(ActionAnalysis::action).containsExactly("CHECK", "FOLD");
+            assertThat(flop.actions().getLast().potOdds())
+                .as("a fold is judged by the price of the call")
+                .isCloseTo(40.0 / 145, within(1e-9));
+        }
+
+        @Test
+        @DisplayName("Folding aces to a small bet is a blunder, calling with them is not")
+        void judgesDecisions() {
+            RecordedHand fold = new RecordedHand(5, 10)
+                .player("Hero", 1000, "As", "Ah")
+                .player("Villain", 1000, "7c", "2d")
+                .action("Hero", "SMALL_BLIND", 5, GamePhase.PRE_FLOP)
+                .action("Villain", "BIG_BLIND", 10, GamePhase.PRE_FLOP)
+                .action("Hero", "FOLD", 0, GamePhase.PRE_FLOP);
+
+            HandAnalysisDto analysis = handAnalysisService.analyzeHand(fold.build(), "Hero");
+
+            assertThat(analysis.getBlunderCount()).isEqualTo(1);
+            assertThat(analysis.getMistakeCount()).isEqualTo(1);
+            assertThat(analysis.keyDecisions()).singleElement().satisfies(decision -> {
+                assertThat(decision.actualAction()).isEqualTo("FOLD");
+                assertThat(decision.optimalAction()).isEqualTo("RAISE");
+                assertThat(decision.evDifference()).isEqualTo(analysis.evDifference());
+            });
+            assertThat(analysis.suggestions()).containsExactly("Pre-flop: consider RAISE instead of FOLD");
+            assertThat(analysis.studyTopics()).contains("Defending against bets");
+        }
+
+        @Test
+        @DisplayName("A short stack can only win what it can match")
+        void shortStackWinsOnlyItsShare() {
+            RecordedHand hand = new RecordedHand(5, 10)
+                .player("Short", 40, "7c", "2d")
+                .player("Deep", 2000, "As", "Ah")
+                .action("Short", "SMALL_BLIND", 5, GamePhase.PRE_FLOP)
+                .action("Deep", "BIG_BLIND", 10, GamePhase.PRE_FLOP)
+                .action("Short", "CALL", 5, GamePhase.PRE_FLOP)
+                .action("Deep", "RAISE", 1990, GamePhase.PRE_FLOP)
+                .action("Short", "FOLD", 0, GamePhase.PRE_FLOP);
+
+            ActionAnalysis fold = handAnalysisService.analyzeHand(hand.build(), "Short")
+                .streetAnalyses().get(GamePhase.PRE_FLOP).actions().getLast();
+
+            assertThat(fold.potOdds()).as("30 to win 50").isCloseTo(30.0 / 80, within(1e-9));
+            assertThat(fold.options()).extracting(EVResult::action)
+                .containsExactlyInAnyOrder(PlayerAction.FOLD, PlayerAction.CALL);
+        }
+
+        @Test
+        @DisplayName("Hands from before the blinds were recorded start with them in the pot")
+        void oldHandsHaveBlindsToo() {
+            HandAnalysisDto analysis = handAnalysisService.analyzeHand(
+                createTestHandHistory("TestPlayer"), "TestPlayer");
+
+            assertThat(analysis.streetAnalyses().get(GamePhase.PRE_FLOP).potAtStart()).isEqualTo(15);
+        }
+
+        @Test
+        @DisplayName("The summary says who won, not whose hand it was")
+        void summary() {
+            RecordedHand hand = new RecordedHand(5, 10)
+                .player("Hero", 1000, "As", "Ah")
+                .player("Villain", 1000, "7c", "2d")
+                .action("Hero", "SMALL_BLIND", 5, GamePhase.PRE_FLOP)
+                .action("Villain", "BIG_BLIND", 10, GamePhase.PRE_FLOP)
+                .action("Hero", "FOLD", 0, GamePhase.PRE_FLOP);
+            HandHistory history = hand.build();
+            history.setWinnerName("Villain");
+            history.setWinningHandDescription("All opponents folded");
+            history.setFinalPot(15);
+
+            assertThat(handAnalysisService.analyzeHand(history, "Hero").handSummary())
+                .isEqualTo("Hand #1: Lost (All opponents folded). Final pot: 15 chips.");
+            assertThat(handAnalysisService.analyzeHand(history, "Villain").handSummary())
+                .isEqualTo("Hand #1: Won (All opponents folded). Final pot: 15 chips.");
         }
 
         private HandHistory createTestHandHistory(String playerName) {
@@ -756,6 +994,55 @@ class HandAnalysisServiceTest {
             assertThat(max - min)
                 .as("Multiple equity calculations should be consistent")
                 .isLessThan(0.05);
+        }
+    }
+
+    private static List<Card> cards(String... notations) {
+        return Arrays.stream(notations).map(Card::parse).toList();
+    }
+
+    /** Builds the record of a hand step by step. */
+    private static final class RecordedHand {
+
+        private final HandHistory history = new HandHistory();
+
+        RecordedHand(int smallBlind, int bigBlind) {
+            history.setId(UUID.randomUUID());
+            history.setGameId(UUID.randomUUID());
+            history.setHandNumber(1);
+            history.setSmallBlind(smallBlind);
+            history.setBigBlind(bigBlind);
+        }
+
+        RecordedHand player(String name, int chips, String card1, String card2) {
+            HandHistory.HandHistoryPlayer player = new HandHistory.HandHistoryPlayer();
+            player.setPlayerId(UUID.nameUUIDFromBytes(name.getBytes()));
+            player.setPlayerName(name);
+            player.setStartingChips(chips);
+            player.setSeatPosition(history.getPlayers().size());
+            player.setHoleCard1Suit(Card.parse(card1).getSuit().name());
+            player.setHoleCard1Value(Card.parse(card1).getValue().name());
+            player.setHoleCard2Suit(Card.parse(card2).getSuit().name());
+            player.setHoleCard2Value(Card.parse(card2).getValue().name());
+            history.getPlayers().add(player);
+            return this;
+        }
+
+        RecordedHand action(String player, String action, int amount, GamePhase street) {
+            history.getActions().add(new HandHistory.ActionRecord(
+                UUID.nameUUIDFromBytes(player.getBytes()), player, action, amount, street.name(), LocalDateTime.now()));
+            return this;
+        }
+
+        RecordedHand board(String... cards) {
+            for (Card card : cards(cards)) {
+                history.getBoard().add(new HandHistory.CardRecord(card.getSuit().name(), card.getValue().name()));
+            }
+            return this;
+        }
+
+        HandHistory build() {
+            return history;
         }
     }
 }
