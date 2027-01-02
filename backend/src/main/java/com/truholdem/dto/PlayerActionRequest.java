@@ -1,15 +1,16 @@
 package com.truholdem.dto;
 
-import com.truholdem.model.PlayerAction;
-import jakarta.validation.constraints.Min;
-import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.NotNull;
+import java.util.UUID;
 
+import com.truholdem.model.PlayerAction;
+
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotNull;
 
 public class PlayerActionRequest {
 
-    @NotBlank(message = "Player ID is required")
-    private String playerId;
+    /** Only needed over WebSocket: over HTTP the player is part of the address. */
+    private UUID playerId;
 
     @NotNull(message = "Action is required")
     private PlayerAction action;
@@ -20,18 +21,17 @@ public class PlayerActionRequest {
     public PlayerActionRequest() {
     }
 
-    public PlayerActionRequest(String playerId, PlayerAction action, int amount) {
+    public PlayerActionRequest(UUID playerId, PlayerAction action, int amount) {
         this.playerId = playerId;
         this.action = action;
         this.amount = amount;
     }
 
-    
-    public String getPlayerId() {
+    public UUID getPlayerId() {
         return playerId;
     }
 
-    public void setPlayerId(String playerId) {
+    public void setPlayerId(UUID playerId) {
         this.playerId = playerId;
     }
 
@@ -49,14 +49,5 @@ public class PlayerActionRequest {
 
     public void setAmount(int amount) {
         this.amount = amount;
-    }
-
-    @Override
-    public String toString() {
-        return "PlayerActionRequest{" +
-                "playerId='" + playerId + '\'' +
-                ", action=" + action +
-                ", amount=" + amount +
-                '}';
     }
 }
