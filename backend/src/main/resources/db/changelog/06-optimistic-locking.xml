@@ -15,6 +15,9 @@
     </changeSet>
 
     <changeSet id="06-002" author="truholdem">
+        <preConditions onFail="MARK_RAN">
+            <not><columnExists tableName="poker_games" columnName="created_at"/></not>
+        </preConditions>
         <comment>Add audit columns to poker_games</comment>
         <addColumn tableName="poker_games">
             <column name="created_at" type="TIMESTAMP WITH TIME ZONE" defaultValueComputed="CURRENT_TIMESTAMP">

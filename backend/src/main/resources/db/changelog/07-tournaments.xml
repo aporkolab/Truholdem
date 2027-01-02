@@ -226,6 +226,7 @@
 
     
     <changeSet id="07-tournaments-007" author="truholdem" context="cleanup">
+        <validCheckSum>ANY</validCheckSum>
         <preConditions onFail="MARK_RAN">
             <columnExists tableName="tournament_registrations" columnName="chips"/>
         </preConditions>
@@ -239,7 +240,6 @@
         <dropColumn tableName="tournaments" columnName="big_blind"/>
         <dropColumn tableName="tournaments" columnName="blind_increase_minutes"/>
         <dropColumn tableName="tournaments" columnName="prize_pool"/>
-        <dropColumn tableName="tournaments" columnName="active_game_id"/>
     </changeSet>
 
     

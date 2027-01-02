@@ -14,5 +14,6 @@
     <include file="db/changelog/07-tournaments.xml"/>
     <include file="db/changelog/08-player-user-link.xml"/>
     <include file="db/changelog/09-oauth-support.xml"/>
+    <include file="db/changelog/10-align-schema-with-entities.xml"/>
 
 </databaseChangeLog>

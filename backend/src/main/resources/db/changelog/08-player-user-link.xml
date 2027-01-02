@@ -7,6 +7,9 @@
 
     <!-- Add user_id column to players table to link players to authenticated users -->
     <changeSet id="add-user-id-to-players" author="truholdem">
+        <preConditions onFail="MARK_RAN">
+            <not><columnExists tableName="players" columnName="user_id"/></not>
+        </preConditions>
         <addColumn tableName="players">
             <column name="user_id" type="uuid">
                 <constraints nullable="true"/>

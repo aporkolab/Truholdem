@@ -1,0 +1,177 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog
+        xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+        http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+
+    <!-- Brings the schema built by 01-09 in line with the JPA entities, so the application
+         starts with spring.jpa.hibernate.ddl-auto=validate on a migrated database. -->
+
+    <changeSet id="10-rename-card-value-columns" author="truholdem">
+        <comment>"value" is a reserved word, the Card embeddable maps to card_value</comment>
+        <renameColumn tableName="game_community_cards" oldColumnName="value" newColumnName="card_value"
+                      columnDataType="VARCHAR(10)"/>
+        <renameColumn tableName="game_deck" oldColumnName="value" newColumnName="card_value"
+                      columnDataType="VARCHAR(10)"/>
+        <renameColumn tableName="player_hand" oldColumnName="value" newColumnName="card_value"
+                      columnDataType="VARCHAR(10)"/>
+    </changeSet>
+
+    <changeSet id="10-collection-table-keys" author="truholdem">
+        <comment>Every game load reads these tables by owner id and they had no key or index</comment>
+        <addPrimaryKey tableName="game_community_cards" columnNames="game_id, community_cards_order"
+                       constraintName="pk_game_community_cards"/>
+        <addPrimaryKey tableName="game_deck" columnNames="game_id, deck_order"
+                       constraintName="pk_game_deck"/>
+        <addPrimaryKey tableName="player_hand" columnNames="player_id, hand_order"
+                       constraintName="pk_player_hand"/>
+        <addPrimaryKey tableName="hand_history_actions" columnNames="hand_history_id, action_order"
+                       constraintName="pk_hand_history_actions"/>
+        <addPrimaryKey tableName="hand_history_board" columnNames="hand_history_id, card_order"
+                       constraintName="pk_hand_history_board"/>
+
+        <createIndex tableName="hand_history_players" indexName="idx_hand_history_players_history">
+            <column name="hand_history_id"/>
+        </createIndex>
+        <createIndex tableName="game_winner_ids" indexName="idx_game_winner_ids_game">
+            <column name="game_id"/>
+        </createIndex>
+    </changeSet>
+
+    <changeSet id="10-game-button-and-aggressor" author="truholdem">
+        <addColumn tableName="poker_games">
+            <column name="last_aggressor_id" type="UUID"/>
+            <column name="button_seat_position" type="INT" defaultValueNumeric="0">
+                <constraints nullable="false"/>
+            </column>
+            <column name="dead_button" type="BOOLEAN" defaultValueBoolean="false">
+                <constraints nullable="false"/>
+            </column>
+        </addColumn>
+    </changeSet>
+
+    <changeSet id="10-game-missed-blinds" author="truholdem">
+        <createTable tableName="game_missed_blinds">
+            <column name="game_id" type="UUID">
+                <constraints nullable="false"/>
+            </column>
+            <column name="seat_position" type="INT">
+                <constraints nullable="false"/>
+            </column>
+            <column name="missed_amount" type="INT"/>
+        </createTable>
+        <addPrimaryKey tableName="game_missed_blinds" columnNames="game_id, seat_position"
+                       constraintName="pk_game_missed_blinds"/>
+        <addForeignKeyConstraint
+                baseTableName="game_missed_blinds"
+                baseColumnNames="game_id"
+                constraintName="fk_game_missed_blinds_game"
+                referencedTableName="poker_games"
+                referencedColumnNames="id"
+                onDelete="CASCADE"/>
+    </changeSet>
+
+    <changeSet id="10-side-pots" author="truholdem">
+        <createTable tableName="side_pots">
+            <column name="id" type="BIGINT" autoIncrement="true">
+                <constraints primaryKey="true" nullable="false"/>
+            </column>
+            <column name="game_id" type="UUID"/>
+            <column name="amount" type="INT" defaultValueNumeric="0">
+                <constraints nullable="false"/>
+            </column>
+            <column name="contribution_per_player" type="INT" defaultValueNumeric="0">
+                <constraints nullable="false"/>
+            </column>
+        </createTable>
+        <addForeignKeyConstraint
+                baseTableName="side_pots"
+                baseColumnNames="game_id"
+                constraintName="fk_side_pots_game"
+                referencedTableName="poker_games"
+                referencedColumnNames="id"
+                onDelete="CASCADE"/>
+        <createIndex tableName="side_pots" indexName="idx_side_pots_game">
+            <column name="game_id"/>
+        </createIndex>
+
+        <createTable tableName="sidepot_eligible_players">
+            <column name="sidepot_id" type="BIGINT">
+                <constraints nullable="false"/>
+            </column>
+            <column name="player_id" type="UUID"/>
+        </createTable>
+        <addForeignKeyConstraint
+                baseTableName="sidepot_eligible_players"
+                baseColumnNames="sidepot_id"
+                constraintName="fk_sidepot_eligible_players_sidepot"
+                referencedTableName="side_pots"
+                referencedColumnNames="id"
+                onDelete="CASCADE"/>
+        <createIndex tableName="sidepot_eligible_players" indexName="idx_sidepot_eligible_players_sidepot">
+            <column name="sidepot_id"/>
+        </createIndex>
+    </changeSet>
+
+    <changeSet id="10-drop-unmapped-side-pot-tables" author="truholdem">
+        <comment>Replaced by side_pots, no entity ever mapped to them. Kept if somebody stored data there.</comment>
+        <preConditions onFail="MARK_RAN">
+            <sqlCheck expectedResult="0">SELECT COUNT(*) FROM game_side_pots</sqlCheck>
+            <sqlCheck expectedResult="0">SELECT COUNT(*) FROM side_pot_eligible_player_ids</sqlCheck>
+        </preConditions>
+        <dropTable tableName="side_pot_eligible_player_ids"/>
+        <dropTable tableName="game_side_pots"/>
+    </changeSet>
+
+    <changeSet id="10-instants-with-time-zone" author="truholdem">
+        <comment>The entities store these as java.time.Instant</comment>
+        <modifyDataType tableName="poker_games" columnName="created_at" newDataType="TIMESTAMP WITH TIME ZONE"/>
+        <modifyDataType tableName="poker_games" columnName="updated_at" newDataType="TIMESTAMP WITH TIME ZONE"/>
+        <modifyDataType tableName="users" columnName="created_at" newDataType="TIMESTAMP WITH TIME ZONE"/>
+        <modifyDataType tableName="users" columnName="updated_at" newDataType="TIMESTAMP WITH TIME ZONE"/>
+        <modifyDataType tableName="users" columnName="last_login" newDataType="TIMESTAMP WITH TIME ZONE"/>
+        <modifyDataType tableName="refresh_tokens" columnName="created_at" newDataType="TIMESTAMP WITH TIME ZONE"/>
+        <modifyDataType tableName="refresh_tokens" columnName="expiry_date" newDataType="TIMESTAMP WITH TIME ZONE"/>
+        <modifyDataType tableName="tournaments" columnName="created_at" newDataType="TIMESTAMP WITH TIME ZONE"/>
+        <modifyDataType tableName="tournaments" columnName="start_time" newDataType="TIMESTAMP WITH TIME ZONE"/>
+        <modifyDataType tableName="tournaments" columnName="end_time" newDataType="TIMESTAMP WITH TIME ZONE"/>
+        <modifyDataType tableName="tournaments" columnName="level_start_time" newDataType="TIMESTAMP WITH TIME ZONE"/>
+        <modifyDataType tableName="tournament_tables" columnName="created_at" newDataType="TIMESTAMP WITH TIME ZONE"/>
+        <modifyDataType tableName="tournament_tables" columnName="closed_at" newDataType="TIMESTAMP WITH TIME ZONE"/>
+        <modifyDataType tableName="tournament_registrations" columnName="registered_at" newDataType="TIMESTAMP WITH TIME ZONE"/>
+        <modifyDataType tableName="tournament_registrations" columnName="started_playing_at" newDataType="TIMESTAMP WITH TIME ZONE"/>
+        <modifyDataType tableName="tournament_registrations" columnName="eliminated_at" newDataType="TIMESTAMP WITH TIME ZONE"/>
+    </changeSet>
+
+    <changeSet id="10-players-user-index" author="truholdem">
+        <comment>08 is skipped when 02 already added the column, so its index and delete rule were lost</comment>
+        <preConditions onFail="MARK_RAN">
+            <not><indexExists tableName="players" indexName="idx_players_user_id"/></not>
+            <foreignKeyConstraintExists foreignKeyTableName="players" foreignKeyName="fk_player_user"/>
+        </preConditions>
+        <createIndex tableName="players" indexName="idx_players_user_id">
+            <column name="user_id"/>
+        </createIndex>
+        <dropForeignKeyConstraint baseTableName="players" constraintName="fk_player_user"/>
+        <addForeignKeyConstraint
+                baseTableName="players"
+                baseColumnNames="user_id"
+                constraintName="fk_players_user"
+                referencedTableName="users"
+                referencedColumnNames="id"
+                onDelete="SET NULL"/>
+    </changeSet>
+
+    <changeSet id="10-missing-and-duplicate-indexes" author="truholdem">
+        <createIndex tableName="tournaments" indexName="idx_tournament_status">
+            <column name="status"/>
+        </createIndex>
+        <createIndex tableName="tournament_registrations" indexName="idx_reg_tournament">
+            <column name="tournament_id"/>
+        </createIndex>
+        <!-- 06-003 created the same index as idx_game_finished -->
+        <dropIndex tableName="poker_games" indexName="idx_games_finished"/>
+    </changeSet>
+
+</databaseChangeLog>
