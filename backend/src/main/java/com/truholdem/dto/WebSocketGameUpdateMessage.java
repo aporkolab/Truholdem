@@ -1,15 +1,16 @@
 package com.truholdem.dto;
 
-import com.truholdem.model.Game;
 import com.truholdem.model.GameUpdateType;
 
 /**
- * DTO representing a game update message for WebSocket broadcasts.
- * Uses GameUpdateType enum for type-safe update categorization.
+ * What the subscribers of a game get after every change. It always has the whole state, so a client
+ * that missed a message only needs the next one.
+ *
+ * @param payload details of the change, or null
  */
 public record WebSocketGameUpdateMessage(
-    GameUpdateType type,
-    Game game,
-    Object payload,
-    String message
-) {}
+        GameUpdateType type,
+        GameResponse game,
+        Object payload,
+        String message) {
+}

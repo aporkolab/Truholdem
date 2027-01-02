@@ -10,67 +10,39 @@ import org.springframework.web.socket.config.annotation.StompEndpointRegistry;
 import org.springframework.web.socket.config.annotation.WebSocketMessageBrokerConfigurer;
 
 /**
- * WebSocket configuration with security.
- *
- * Security features:
- * - JWT authentication via STOMP headers on CONNECT
- * - Restricted allowed origins (configured via properties)
- * - User destination prefix for private messages
+ * STOMP over WebSocket at {@code /api/ws}, with and without SockJS.
  */
 @Configuration
 @EnableWebSocketMessageBroker
 @ConditionalOnProperty(name = "app.websocket.enabled", havingValue = "true", matchIfMissing = true)
 public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
-    private final AppProperties appProperties;
+    private final AppProperties properties;
     private final WebSocketAuthInterceptor webSocketAuthInterceptor;
 
-    public WebSocketConfig(AppProperties appProperties, WebSocketAuthInterceptor webSocketAuthInterceptor) {
-        this.appProperties = appProperties;
+    public WebSocketConfig(AppProperties properties, WebSocketAuthInterceptor webSocketAuthInterceptor) {
+        this.properties = properties;
         this.webSocketAuthInterceptor = webSocketAuthInterceptor;
     }
 
     @Override
-    public void configureMessageBroker(MessageBrokerRegistry config) {
-        config.enableSimpleBroker("/topic", "/queue");
-        config.setApplicationDestinationPrefixes("/app");
-        config.setUserDestinationPrefix("/user");
+    public void configureMessageBroker(MessageBrokerRegistry registry) {
+        registry.enableSimpleBroker("/topic", "/queue");
+        registry.setApplicationDestinationPrefixes("/app");
+        registry.setUserDestinationPrefix("/user");
+        // A client must not get an older state after a newer one
+        registry.setPreservePublishOrder(true);
     }
 
     @Override
     public void registerStompEndpoints(StompEndpointRegistry registry) {
-        // Get allowed origins from configuration, with secure defaults
-        String[] allowedOrigins = getAllowedOrigins();
-
-        registry.addEndpoint("/ws")
-                .setAllowedOrigins(allowedOrigins)
-                .withSockJS();
-
-        // Also register without SockJS for native WebSocket clients
-        registry.addEndpoint("/ws")
-                .setAllowedOrigins(allowedOrigins);
+        String[] origins = properties.websocket().allowedOrigins().toArray(String[]::new);
+        registry.addEndpoint("/ws").setAllowedOrigins(origins);
+        registry.addEndpoint("/ws").setAllowedOrigins(origins).withSockJS();
     }
 
     @Override
     public void configureClientInboundChannel(ChannelRegistration registration) {
-        // Add JWT authentication interceptor for WebSocket messages
         registration.interceptors(webSocketAuthInterceptor);
-    }
-
-    /**
-     * Gets allowed origins from configuration.
-     * Falls back to localhost origins if not configured.
-     */
-    private String[] getAllowedOrigins() {
-        var origins = appProperties.getWebsocket().getAllowedOrigins();
-        if (origins == null || origins.isEmpty()) {
-            // Secure defaults - only localhost for development
-            return new String[]{"http://localhost:4200", "http://localhost:3000"};
-        }
-
-        // Filter out wildcard "*" for security
-        return origins.stream()
-                .filter(origin -> !"*".equals(origin))
-                .toArray(String[]::new);
     }
 }
