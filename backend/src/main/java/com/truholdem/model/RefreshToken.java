@@ -105,7 +105,6 @@ public class RefreshToken {
     public String toString() {
         return "RefreshToken{" +
                 "id=" + id +
-                ", token='" + token + '\'' +
                 ", expiryDate=" + expiryDate +
                 ", createdAt=" + createdAt +
                 '}';

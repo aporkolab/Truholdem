@@ -1,79 +1,60 @@
 package com.truholdem.security;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.context.annotation.Lazy;
-import org.springframework.lang.NonNull;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.MessageChannel;
 import org.springframework.messaging.simp.stomp.StompCommand;
 import org.springframework.messaging.simp.stomp.StompHeaderAccessor;
 import org.springframework.messaging.support.ChannelInterceptor;
 import org.springframework.messaging.support.MessageHeaderAccessor;
-import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
-import org.springframework.security.core.context.SecurityContextHolder;
-import org.springframework.security.core.userdetails.UserDetails;
-import org.springframework.security.core.userdetails.UserDetailsService;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.stereotype.Component;
-import org.springframework.util.StringUtils;
 
 /**
- * WebSocket channel interceptor that authenticates STOMP connections using JWT tokens.
- * Validates the token on CONNECT and sets up the security context for the WebSocket session.
+ * Authenticates STOMP sessions and keeps clients away from the broker's own destinations.
+ *
+ * <p>The token arrives in the {@code Authorization} header of the CONNECT frame. Guests connect
+ * without one; a session with an invalid token is refused. An exception thrown here reaches the
+ * client as an ERROR frame.
  */
 @Component
 public class WebSocketAuthInterceptor implements ChannelInterceptor {
 
-    private static final Logger logger = LoggerFactory.getLogger(WebSocketAuthInterceptor.class);
-    private static final String AUTHORIZATION_HEADER = "Authorization";
     private static final String BEARER_PREFIX = "Bearer ";
 
-    private final JwtUtil jwtUtil;
-    private final UserDetailsService userDetailsService;
+    private final JwtDecoder jwtDecoder;
+    private final UserTokenConverter tokenConverter;
 
-    public WebSocketAuthInterceptor(JwtUtil jwtUtil, @Lazy UserDetailsService userDetailsService) {
-        this.jwtUtil = jwtUtil;
-        this.userDetailsService = userDetailsService;
+    public WebSocketAuthInterceptor(JwtDecoder jwtDecoder, UserTokenConverter tokenConverter) {
+        this.jwtDecoder = jwtDecoder;
+        this.tokenConverter = tokenConverter;
     }
 
     @Override
-    public Message<?> preSend(@NonNull Message<?> message, @NonNull MessageChannel channel) {
+    public Message<?> preSend(Message<?> message, MessageChannel channel) {
         StompHeaderAccessor accessor = MessageHeaderAccessor.getAccessor(message, StompHeaderAccessor.class);
+        StompCommand command = accessor == null ? null : accessor.getCommand();
 
-        if (accessor != null && StompCommand.CONNECT.equals(accessor.getCommand())) {
-            String authHeader = accessor.getFirstNativeHeader(AUTHORIZATION_HEADER);
+        if (command == StompCommand.CONNECT || command == StompCommand.STOMP) {
+            String header = accessor.getFirstNativeHeader("Authorization");
+            if (header != null && header.startsWith(BEARER_PREFIX)) {
+                accessor.setUser(tokenConverter.convert(jwtDecoder.decode(header.substring(BEARER_PREFIX.length()))));
+            }
+        } else if (command == StompCommand.SEND) {
+            // The broker would deliver a message sent to /topic/** to every subscriber as if it came from the server
+            requirePrefix(accessor.getDestination(), "/app/");
+        } else if (command == StompCommand.SUBSCRIBE) {
+            requirePrefix(accessor.getDestination(), "/topic/", "/user/", "/app/");
+        }
+        return message;
+    }
 
-            if (StringUtils.hasText(authHeader) && authHeader.startsWith(BEARER_PREFIX)) {
-                String token = authHeader.substring(BEARER_PREFIX.length());
-
-                try {
-                    if (jwtUtil.validateToken(token)) {
-                        String username = jwtUtil.getUsernameFromToken(token);
-                        UserDetails userDetails = userDetailsService.loadUserByUsername(username);
-
-                        if (jwtUtil.validateToken(token, userDetails)) {
-                            UsernamePasswordAuthenticationToken authentication =
-                                    new UsernamePasswordAuthenticationToken(
-                                            userDetails,
-                                            null,
-                                            userDetails.getAuthorities()
-                                    );
-                            SecurityContextHolder.getContext().setAuthentication(authentication);
-                            accessor.setUser(authentication);
-                            logger.debug("WebSocket authenticated for user: {}", username);
-                        }
-                    } else {
-                        logger.warn("Invalid JWT token in WebSocket connection");
-                    }
-                } catch (Exception e) {
-                    logger.error("WebSocket authentication failed: {}", e.getMessage());
-                }
-            } else {
-                // Allow anonymous connections for public game viewing (read-only)
-                logger.debug("WebSocket connection without authentication - limited access");
+    private static void requirePrefix(String destination, String... prefixes) {
+        for (String prefix : prefixes) {
+            if (destination != null && destination.startsWith(prefix)) {
+                return;
             }
         }
-
-        return message;
+        throw new AccessDeniedException("Destination not allowed: " + destination);
     }
 }

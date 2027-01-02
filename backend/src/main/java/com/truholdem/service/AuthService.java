@@ -1,24 +1,26 @@
 package com.truholdem.service;
 
-import com.truholdem.dto.*;
+import com.truholdem.dto.ChangePasswordRequestDto;
+import com.truholdem.dto.JwtResponseDto;
+import com.truholdem.dto.LoginRequestDto;
+import com.truholdem.dto.MessageResponseDto;
+import com.truholdem.dto.TokenRefreshRequestDto;
+import com.truholdem.dto.UserRegistrationDto;
 import com.truholdem.exception.InvalidCredentialsException;
+import com.truholdem.exception.ResourceNotFoundException;
 import com.truholdem.exception.TokenRefreshException;
 import com.truholdem.model.RefreshToken;
+import com.truholdem.model.Role;
 import com.truholdem.model.User;
-import com.truholdem.repository.RefreshTokenRepository;
-import com.truholdem.security.JwtUtil;
+import com.truholdem.security.JwtService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.security.authentication.AuthenticationManager;
-import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
-import org.springframework.security.core.Authentication;
 import org.springframework.security.core.AuthenticationException;
+import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-
-import java.time.Instant;
-import java.util.UUID;
 
 @Service
 @Transactional
@@ -29,172 +31,89 @@ public class AuthService {
     private final AuthenticationManager authenticationManager;
     private final UserService userService;
     private final RefreshTokenService refreshTokenService;
-    private final JwtUtil jwtUtil;
-    private final RefreshTokenRepository refreshTokenRepository;
+    private final JwtService jwtService;
 
     public AuthService(AuthenticationManager authenticationManager,
-                      UserService userService,
-                      RefreshTokenService refreshTokenService,
-                      JwtUtil jwtUtil,
-                      RefreshTokenRepository refreshTokenRepository) {
+                       UserService userService,
+                       RefreshTokenService refreshTokenService,
+                       JwtService jwtService) {
         this.authenticationManager = authenticationManager;
         this.userService = userService;
         this.refreshTokenService = refreshTokenService;
-        this.jwtUtil = jwtUtil;
-        this.refreshTokenRepository = refreshTokenRepository;
+        this.jwtService = jwtService;
     }
 
-    @Transactional
-    public JwtResponseDto login(LoginRequestDto loginRequest) {
-        logger.info("Attempting login for username: {}", loginRequest.getUsername());
-        logger.debug("Login password length: {}, first char code: {}, last char code: {}",
-            loginRequest.getPassword().length(),
-            (int) loginRequest.getPassword().charAt(0),
-            (int) loginRequest.getPassword().charAt(loginRequest.getPassword().length() - 1));
-
-        try {
-            Authentication authentication = authenticationManager.authenticate(
-                new UsernamePasswordAuthenticationToken(
-                    loginRequest.getUsername(),
-                    loginRequest.getPassword()
-                )
-            );
-
-            User user = (User) authentication.getPrincipal();
-            
-            // Update last login time
-            userService.updateLastLogin(user);
-
-            // Generate tokens
-            String accessToken = jwtUtil.generateToken(user);
-            RefreshToken refreshToken = refreshTokenService.createRefreshToken(user);
-
-            logger.info("Login successful for user: {}", user.getUsername());
-
-            return new JwtResponseDto(
-                accessToken,
-                refreshToken.getToken(),
-                "Bearer",
-                jwtUtil.getTokenExpiration(),
-                user.getUsername(),
-                user.getEmail(),
-                user.getRoles().stream()
-                    .map(role -> role.getName())
-                    .toList()
-            );
-
-        } catch (AuthenticationException e) {
-            logger.warn("Login failed for username: {} - {}", loginRequest.getUsername(), e.getMessage());
-            throw new InvalidCredentialsException("Invalid username or password");
-        }
+    public JwtResponseDto login(LoginRequestDto request) {
+        User user = authenticate(request.getUsername(), request.getPassword(), "Invalid username or password");
+        userService.updateLastLogin(user);
+        logger.info("User {} logged in", user.getId());
+        return tokensFor(user, refreshTokenService.createRefreshToken(user).getToken());
     }
 
-    @Transactional
-    public MessageResponseDto register(UserRegistrationDto registrationRequest) {
-        logger.info("Attempting to register new user: {}", registrationRequest.getUsername());
-
-        User user = userService.createUser(registrationRequest);
-        
-        logger.info("User registered successfully: {}", user.getUsername());
+    public MessageResponseDto register(UserRegistrationDto request) {
+        userService.createUser(request);
         return new MessageResponseDto("User registered successfully!");
     }
 
-    @Transactional
+    @Transactional(readOnly = true)
     public JwtResponseDto refreshToken(TokenRefreshRequestDto request) {
-        String requestRefreshToken = request.getRefreshToken();
-        logger.debug("Attempting to refresh token");
-
-        return refreshTokenService.findByToken(requestRefreshToken)
+        User user = refreshTokenService.findByToken(request.getRefreshToken())
                 .map(refreshTokenService::verifyExpiration)
                 .map(RefreshToken::getUser)
-                .map(user -> {
-                    String newAccessToken = jwtUtil.generateToken(user);
-                    logger.debug("Token refreshed successfully for user: {}", user.getUsername());
-                    
-                    return new JwtResponseDto(
-                        newAccessToken,
-                        requestRefreshToken,
-                        "Bearer",
-                        jwtUtil.getTokenExpiration(),
-                        user.getUsername(),
-                        user.getEmail(),
-                        user.getRoles().stream()
-                            .map(role -> role.getName())
-                            .toList()
-                    );
-                })
-                .orElseThrow(() -> {
-                    logger.warn("Invalid refresh token provided");
-                    return new TokenRefreshException(requestRefreshToken, "Refresh token is not in database!");
-                });
+                .filter(User::isEnabled)
+                .orElseThrow(() -> new TokenRefreshException("The session has ended, please log in again"));
+        return tokensFor(user, request.getRefreshToken());
     }
 
-    @Transactional
-    public MessageResponseDto logout(String username) {
-        logger.info("Logging out user: {}", username);
-
-        User user = userService.findByUsername(username)
-                .orElseThrow(() -> new RuntimeException("User not found: " + username));
-
-        refreshTokenService.deleteByUser(user);
-        
-        logger.info("User logged out successfully: {}", username);
+    /**
+     * @param refreshToken the session to end, or null to end every session of the user
+     */
+    public MessageResponseDto logout(String username, String refreshToken) {
+        if (refreshToken == null) {
+            return logoutAllDevices(username);
+        }
+        refreshTokenService.deleteByToken(requireUser(username), refreshToken);
         return new MessageResponseDto("User logged out successfully!");
     }
 
-    @Transactional
     public MessageResponseDto logoutAllDevices(String username) {
-        logger.info("Logging out user from all devices: {}", username);
-
-        User user = userService.findByUsername(username)
-                .orElseThrow(() -> new RuntimeException("User not found: " + username));
-
-        refreshTokenService.deleteByUser(user);
-        
-        logger.info("User logged out from all devices: {}", username);
+        refreshTokenService.deleteByUser(requireUser(username));
         return new MessageResponseDto("User logged out from all devices!");
     }
 
-    @Transactional
     public MessageResponseDto changePassword(String username, ChangePasswordRequestDto request) {
-        logger.info("Changing password for user: {}", username);
+        authenticate(username, request.getCurrentPassword(), "Current password is incorrect");
+        User user = requireUser(username);
+        userService.changePassword(user, request.getNewPassword());
+        refreshTokenService.deleteByUser(user);
+        return new MessageResponseDto("Password changed successfully! Please log in again.");
+    }
 
+    private User authenticate(String username, String password, String failureMessage) {
         try {
-            // Verify current password
-            authenticationManager.authenticate(
-                new UsernamePasswordAuthenticationToken(username, request.getCurrentPassword())
-            );
-
-            User user = userService.findByUsername(username)
-                    .orElseThrow(() -> new RuntimeException("User not found: " + username));
-
-            userService.changePassword(user, request.getNewPassword());
-
-            // Invalidate all refresh tokens to force re-login
-            refreshTokenService.deleteByUser(user);
-
-            logger.info("Password changed successfully for user: {}", username);
-            return new MessageResponseDto("Password changed successfully! Please log in again.");
-
+            return (User) authenticationManager
+                    .authenticate(UsernamePasswordAuthenticationToken.unauthenticated(username, password))
+                    .getPrincipal();
         } catch (AuthenticationException e) {
-            logger.warn("Password change failed for user: {} - invalid current password", username);
-            throw new InvalidCredentialsException("Current password is incorrect");
+            logger.warn("Authentication failed: {}", e.getMessage());
+            throw new InvalidCredentialsException(failureMessage);
         }
     }
 
-    @Transactional(readOnly = true)
-    public boolean validateToken(String token) {
-        return jwtUtil.validateToken(token);
+    private User requireUser(String username) {
+        return userService.findByUsername(username)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + username));
     }
 
-    @Transactional(readOnly = true)
-    public String getUsernameFromToken(String token) {
-        return jwtUtil.getUsernameFromToken(token);
-    }
-
-    @Transactional
-    public void cleanupExpiredTokens() {
-        logger.debug("Cleaning up expired refresh tokens");
-        refreshTokenRepository.deleteExpiredTokens(Instant.now());
+    private JwtResponseDto tokensFor(User user, String refreshToken) {
+        Jwt accessToken = jwtService.createAccessToken(user);
+        return new JwtResponseDto(
+                accessToken.getTokenValue(),
+                refreshToken,
+                "Bearer",
+                accessToken.getExpiresAt(),
+                user.getUsername(),
+                user.getEmail(),
+                user.getRoles().stream().map(Role::getName).toList());
     }
 }

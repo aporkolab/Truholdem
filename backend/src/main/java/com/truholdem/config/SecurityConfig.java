@@ -1,160 +1,138 @@
 package com.truholdem.config;
 
-import com.truholdem.security.CustomOAuth2UserService;
-import com.truholdem.security.JwtAuthenticationFilter;
 import com.truholdem.security.OAuth2AuthenticationSuccessHandler;
+import com.truholdem.security.SecurityErrorHandler;
+import com.truholdem.security.UserTokenConverter;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.core.annotation.Order;
+import org.springframework.http.HttpMethod;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.ProviderManager;
 import org.springframework.security.authentication.dao.DaoAuthenticationProvider;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
+import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.core.userdetails.UserDetailsService;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.oauth2.server.resource.web.BearerTokenResolver;
+import org.springframework.security.oauth2.server.resource.web.DefaultBearerTokenResolver;
 import org.springframework.security.web.SecurityFilterChain;
-import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
+import org.springframework.security.web.util.matcher.OrRequestMatcher;
+import org.springframework.security.web.util.matcher.RequestMatcher;
+import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
-import java.util.Arrays;
-import java.util.List;
+
+import java.time.Duration;
 
 /**
- * Security configuration for the TruHoldem application.
- *
- * This configuration implements JWT-based stateless authentication with the following security measures:
- * - JWT token validation for protected endpoints
- * - Stateless session management (no server-side session)
- * - CSRF disabled for REST API (stateless authentication mitigates CSRF risks)
- * - Role-based access control via method security
- * - Secured actuator endpoints (only health/info public)
+ * Who may call what. Requests carry an access token in the {@code Authorization} header; there is
+ * no session and no cookie, so there is nothing for a CSRF attack to use either.
  */
 @Configuration
 @EnableWebSecurity
-@EnableMethodSecurity(prePostEnabled = true)
+@EnableMethodSecurity
 public class SecurityConfig {
 
-    private final JwtAuthenticationFilter jwtAuthenticationFilter;
-    private final CustomOAuth2UserService customOAuth2UserService;
-    private final OAuth2AuthenticationSuccessHandler oAuth2AuthenticationSuccessHandler;
-    private final OAuth2Config oAuth2Config;
+    private static final Logger logger = LoggerFactory.getLogger(SecurityConfig.class);
 
-    public SecurityConfig(JwtAuthenticationFilter jwtAuthenticationFilter,
-                         CustomOAuth2UserService customOAuth2UserService,
-                         OAuth2AuthenticationSuccessHandler oAuth2AuthenticationSuccessHandler,
-                         OAuth2Config oAuth2Config) {
-        this.jwtAuthenticationFilter = jwtAuthenticationFilter;
-        this.customOAuth2UserService = customOAuth2UserService;
-        this.oAuth2AuthenticationSuccessHandler = oAuth2AuthenticationSuccessHandler;
-        this.oAuth2Config = oAuth2Config;
-    }
+    /** Somebody who calls these has no valid access token yet or not any more. */
+    private static final RequestMatcher LOGIN_ENDPOINTS = new OrRequestMatcher(
+            PathPatternRequestMatcher.pathPattern("/auth/login"),
+            PathPatternRequestMatcher.pathPattern("/auth/register"),
+            PathPatternRequestMatcher.pathPattern("/auth/refresh"),
+            PathPatternRequestMatcher.pathPattern("/auth/oauth2/**"));
 
     @Bean
-    @Order(1)
-    public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+    public SecurityFilterChain securityFilterChain(HttpSecurity http,
+                                                   AppProperties properties,
+                                                   CorsConfigurationSource corsConfigurationSource,
+                                                   UserTokenConverter userTokenConverter,
+                                                   SecurityErrorHandler errorHandler,
+                                                   OAuth2Config oAuth2Config,
+                                                   OAuth2AuthenticationSuccessHandler oAuth2SuccessHandler) {
         http
-            // Disable CSRF for stateless REST API (JWT tokens provide CSRF protection)
-            .csrf(csrf -> csrf.disable())
-            .cors(cors -> cors.configurationSource(corsConfigurationSource()))
-            // Stateless session - no session cookies, each request authenticated via JWT
-            .sessionManagement(session -> session
-                .sessionCreationPolicy(SessionCreationPolicy.STATELESS)
-            )
-            .authorizeHttpRequests(authz -> authz
-                // Allow preflight OPTIONS requests
-                .requestMatchers(org.springframework.http.HttpMethod.OPTIONS, "/**").permitAll()
-                // Public authentication endpoints
-                .requestMatchers("/auth/**").permitAll()
+                .csrf(AbstractHttpConfigurer::disable)
+                .logout(AbstractHttpConfigurer::disable)
+                .cors(cors -> cors.configurationSource(corsConfigurationSource))
+                .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .exceptionHandling(errors -> errors
+                        .authenticationEntryPoint(errorHandler)
+                        .accessDeniedHandler(errorHandler))
+                .oauth2ResourceServer(server -> server
+                        .bearerTokenResolver(bearerTokenResolver())
+                        .authenticationEntryPoint(errorHandler)
+                        .accessDeniedHandler(errorHandler)
+                        .jwt(jwt -> jwt.jwtAuthenticationConverter(userTokenConverter)))
+                .authorizeHttpRequests(requests -> {
+                    if (properties.security().prometheusPublic()) {
+                        requests.requestMatchers("/actuator/prometheus").permitAll();
+                    }
+                    requests
+                            .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
+                            .requestMatchers(LOGIN_ENDPOINTS).permitAll()
+                            .requestMatchers("/").permitAll()
+                            .requestMatchers("/swagger-ui/**", "/swagger-ui.html", "/v3/api-docs/**").permitAll()
+                            .requestMatchers("/actuator/health/**", "/actuator/info").permitAll()
+                            .requestMatchers("/actuator/**").hasRole("ADMIN")
+                            // The handshake is open, WebSocketAuthInterceptor checks the STOMP session
+                            .requestMatchers("/ws/**").permitAll()
+                            // Guests may play; GameAuthorizationService decides who controls which seat
+                            .requestMatchers("/v1/poker/game/**").permitAll()
+                            .requestMatchers(HttpMethod.GET, "/stats/**").permitAll()
+                            .anyRequest().authenticated();
+                });
 
-                // API Documentation - public for development
-                .requestMatchers("/swagger-ui/**", "/swagger-ui.html").permitAll()
-                .requestMatchers("/v3/api-docs/**", "/v3/api-docs.yaml").permitAll()
-
-                // Actuator - only health and info public, rest require authentication
-                .requestMatchers("/actuator/health", "/actuator/health/**").permitAll()
-                .requestMatchers("/actuator/info").permitAll()
-                .requestMatchers("/actuator/**").hasRole("ADMIN")
-
-                // WebSocket handshake - allow, actual messages secured via token
-                .requestMatchers("/ws/**").permitAll()
-
-                // Poker game endpoints - allow guest play
-                .requestMatchers("/poker/**").permitAll()
-
-                // Lobby for quick play - allow guests
-                .requestMatchers("/lobby/**").permitAll()
-
-                // Statistics and leaderboard - public for demo
-                .requestMatchers("/stats/**").permitAll()
-
-                // Game endpoints that require auth for user-specific features
-                .requestMatchers("/game/**").authenticated()
-                .requestMatchers("/v1/**").authenticated()
-                .requestMatchers("/v2/**").authenticated()
-                .requestMatchers("/users/**").authenticated()
-                .requestMatchers("/tournaments/**").authenticated()
-
-                // Everything else requires authentication
-                .anyRequest().authenticated()
-            )
-            // Add JWT filter before UsernamePasswordAuthenticationFilter
-            .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
-
-        // Only configure OAuth2 login if at least one provider is configured
         if (oAuth2Config.isAnyOAuthConfigured()) {
-            http.oauth2Login(oauth2 -> oauth2
-                .authorizationEndpoint(authorization -> authorization
-                    .baseUri("/auth/oauth2/authorize")
-                )
-                .redirectionEndpoint(redirection -> redirection
-                    .baseUri("/auth/oauth2/callback/*")
-                )
-                .userInfoEndpoint(userInfo -> userInfo
-                    .userService(customOAuth2UserService)
-                )
-                .successHandler(oAuth2AuthenticationSuccessHandler)
-                .failureHandler((request, response, exception) -> {
-                    response.sendRedirect("http://localhost:4200/auth/login?error=oauth_failed");
-                })
-            );
+            http.oauth2Login(login -> login
+                    .authorizationEndpoint(endpoint -> endpoint.baseUri("/auth/oauth2/authorize"))
+                    .redirectionEndpoint(endpoint -> endpoint.baseUri("/auth/oauth2/callback/*"))
+                    .successHandler(oAuth2SuccessHandler)
+                    .failureHandler((request, response, exception) -> {
+                        logger.warn("OAuth2 login failed: {}", exception.getMessage());
+                        response.sendRedirect(properties.frontendUrl() + "/auth/login?error=oauth_failed");
+                    }));
         }
-
         return http.build();
     }
 
+    /**
+     * Ignores the token where it is not needed: the web client sends its expired one along with the
+     * refresh request, which would otherwise be refused.
+     */
+    private static BearerTokenResolver bearerTokenResolver() {
+        DefaultBearerTokenResolver delegate = new DefaultBearerTokenResolver();
+        return request -> LOGIN_ENDPOINTS.matches(request) ? null : delegate.resolve(request);
+    }
+
     @Bean
-    public AuthenticationManager authenticationManager(UserDetailsService userDetailsService, PasswordEncoder passwordEncoder) {
-        DaoAuthenticationProvider authenticationProvider = new DaoAuthenticationProvider(userDetailsService);
-        authenticationProvider.setPasswordEncoder(passwordEncoder);
-        return new ProviderManager(authenticationProvider);
+    public AuthenticationManager authenticationManager(UserDetailsService userDetailsService,
+                                                       PasswordEncoder passwordEncoder) {
+        DaoAuthenticationProvider provider = new DaoAuthenticationProvider(userDetailsService);
+        provider.setPasswordEncoder(passwordEncoder);
+        return new ProviderManager(provider);
     }
 
     @Bean
     public PasswordEncoder passwordEncoder() {
-        return new BCryptPasswordEncoder(12); // Increased strength for better security
+        return new BCryptPasswordEncoder(12);
     }
 
     @Bean
-    public CorsConfigurationSource corsConfigurationSource() {
-        org.springframework.web.cors.CorsConfiguration configuration = new org.springframework.web.cors.CorsConfiguration();
-        configuration.setAllowedOrigins(Arrays.asList(
-            "http://localhost:4200",
-            "http://localhost:4201",
-            "http://localhost:4202",
-            "http://127.0.0.1:4200",
-            "http://truholdem.porkolab.hu",
-            "https://truholdem.porkolab.hu",
-            "http://www.truholdem.porkolab.hu",
-            "https://www.truholdem.porkolab.hu"
-        ));
-        configuration.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "DELETE", "OPTIONS"));
-        configuration.setAllowedHeaders(List.of("*"));
-        configuration.setAllowCredentials(true);
-        configuration.setMaxAge(3600L);
+    public CorsConfigurationSource corsConfigurationSource(AppProperties properties) {
+        AppProperties.Cors cors = properties.cors();
+        CorsConfiguration configuration = new CorsConfiguration();
+        configuration.setAllowedOrigins(cors.allowedOrigins());
+        configuration.setAllowedMethods(cors.allowedMethods());
+        configuration.setAllowedHeaders(cors.allowedHeaders());
+        configuration.setAllowCredentials(cors.allowCredentials());
+        configuration.setMaxAge(Duration.ofHours(1));
 
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
         source.registerCorsConfiguration("/**", configuration);

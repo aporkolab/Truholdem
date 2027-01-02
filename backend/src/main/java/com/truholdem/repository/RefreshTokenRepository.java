@@ -26,11 +26,5 @@ public interface RefreshTokenRepository extends JpaRepository<RefreshToken, UUID
 
     @Modifying
     @Query("DELETE FROM RefreshToken rt WHERE rt.expiryDate < :now")
-    void deleteExpiredTokens(@Param("now") Instant now);
-
-    @Query("SELECT rt FROM RefreshToken rt WHERE rt.expiryDate < :now")
-    List<RefreshToken> findExpiredTokens(@Param("now") Instant now);
-
-    @Query("SELECT COUNT(rt) FROM RefreshToken rt WHERE rt.user = :user")
-    Long countByUser(@Param("user") User user);
+    int deleteExpiredTokens(@Param("now") Instant now);
 }

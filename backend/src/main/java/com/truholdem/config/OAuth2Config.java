@@ -4,37 +4,30 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Configuration;
 
 /**
- * Configuration class to check if OAuth2 is properly configured.
+ * Tells which OAuth2 providers have credentials. Both are optional.
  */
 @Configuration
 public class OAuth2Config {
 
-    @Value("${spring.security.oauth2.client.registration.google.client-id:}")
-    private String googleClientId;
+    private final boolean googleConfigured;
+    private final boolean githubConfigured;
 
-    @Value("${spring.security.oauth2.client.registration.github.client-id:}")
-    private String githubClientId;
+    public OAuth2Config(
+            @Value("${spring.security.oauth2.client.registration.google.client-id:}") String googleClientId,
+            @Value("${spring.security.oauth2.client.registration.github.client-id:}") String githubClientId) {
+        this.googleConfigured = !googleClientId.isBlank();
+        this.githubConfigured = !githubClientId.isBlank();
+    }
 
-    /**
-     * Check if Google OAuth is configured
-     */
     public boolean isGoogleConfigured() {
-        return googleClientId != null && !googleClientId.isEmpty()
-            && !googleClientId.contains("your-google-client-id");
+        return googleConfigured;
     }
 
-    /**
-     * Check if GitHub OAuth is configured
-     */
     public boolean isGithubConfigured() {
-        return githubClientId != null && !githubClientId.isEmpty()
-            && !githubClientId.contains("your-github-client-id");
+        return githubConfigured;
     }
 
-    /**
-     * Check if any OAuth provider is configured
-     */
     public boolean isAnyOAuthConfigured() {
-        return isGoogleConfigured() || isGithubConfigured();
+        return googleConfigured || githubConfigured;
     }
 }

@@ -12,8 +12,6 @@ import com.truholdem.repository.RoleRepository;
 import com.truholdem.repository.UserRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.cache.annotation.CacheEvict;
-import org.springframework.cache.annotation.Cacheable;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.security.core.userdetails.UserDetailsService;
 import org.springframework.security.core.userdetails.UsernameNotFoundException;
@@ -37,10 +35,10 @@ public class UserService implements UserDetailsService {
     private final PasswordEncoder passwordEncoder;
     private final UserMapper userMapper;
 
-    public UserService(UserRepository userRepository, 
-                      RoleRepository roleRepository,
-                      PasswordEncoder passwordEncoder,
-                      UserMapper userMapper) {
+    public UserService(UserRepository userRepository,
+                       RoleRepository roleRepository,
+                       PasswordEncoder passwordEncoder,
+                       UserMapper userMapper) {
         this.userRepository = userRepository;
         this.roleRepository = roleRepository;
         this.passwordEncoder = passwordEncoder;
@@ -50,67 +48,30 @@ public class UserService implements UserDetailsService {
     @Override
     @Transactional(readOnly = true)
     public UserDetails loadUserByUsername(String usernameOrEmail) throws UsernameNotFoundException {
-        logger.debug("Loading user by username or email: {}", usernameOrEmail);
-        // Try to find by username first, then by email
-        User user = userRepository.findByUsername(usernameOrEmail)
+        return userRepository.findByUsername(usernameOrEmail)
                 .or(() -> userRepository.findByEmail(usernameOrEmail))
                 .orElseThrow(() -> new UsernameNotFoundException("User not found: " + usernameOrEmail));
-
-        logger.debug("Found user: {}, password hash length: {}, starts with $2a$: {}, hash prefix: {}",
-            user.getUsername(),
-            user.getPassword().length(),
-            user.getPassword().startsWith("$2a$"),
-            user.getPassword().substring(0, Math.min(29, user.getPassword().length()))); // Log BCrypt prefix (version + cost + salt prefix)
-        return user;
     }
 
-    @Transactional
-    public User createUser(UserRegistrationDto registrationDto) {
-        logger.info("Creating new user with username: {}", registrationDto.getUsername());
-
-        validateUserRegistration(registrationDto);
-
-        User user = new User();
-        user.setUsername(registrationDto.getUsername());
-        user.setEmail(registrationDto.getEmail());
-
-        String rawPassword = registrationDto.getPassword();
-        String encodedPassword = passwordEncoder.encode(rawPassword);
-
-        // Verify the encoding works correctly
-        boolean verifyMatch = passwordEncoder.matches(rawPassword, encodedPassword);
-        logger.debug("Password encoding - raw length: {}, first char code: {}, last char code: {}, encoded length: {}, starts with $2a$: {}, verify match: {}",
-            rawPassword.length(),
-            (int) rawPassword.charAt(0),
-            (int) rawPassword.charAt(rawPassword.length() - 1),
-            encodedPassword.length(),
-            encodedPassword.startsWith("$2a$"),
-            verifyMatch);
-
-        if (!verifyMatch) {
-            logger.error("CRITICAL: Password encoding verification failed! The encoder cannot verify its own output.");
+    public User createUser(UserRegistrationDto registration) {
+        if (userRepository.existsByUsername(registration.getUsername())) {
+            throw new UserAlreadyExistsException("Username already exists: " + registration.getUsername());
+        }
+        if (userRepository.existsByEmail(registration.getEmail())) {
+            throw new UserAlreadyExistsException("Email already exists: " + registration.getEmail());
         }
 
-        user.setPasswordHash(encodedPassword);
+        User user = new User();
+        user.setUsername(registration.getUsername());
+        user.setEmail(registration.getEmail());
+        user.setPasswordHash(passwordEncoder.encode(registration.getPassword()));
+        user.setFirstName(registration.getFirstName());
+        user.setLastName(registration.getLastName());
+        user.addRole(requireRole("USER"));
 
-        user.setFirstName(registrationDto.getFirstName());
-        user.setLastName(registrationDto.getLastName());
-
-        // Assign default USER role
-        Role userRole = roleRepository.findByName("USER")
-                .orElseThrow(() -> new IllegalStateException("Default USER role not found"));
-        user.addRole(userRole);
-
-        User savedUser = userRepository.save(user);
-        logger.info("User created successfully with ID: {}", savedUser.getId());
-        
-        return savedUser;
-    }
-
-    @Transactional(readOnly = true)
-    @Cacheable(value = "users", key = "#id")
-    public Optional<User> findById(UUID id) {
-        return userRepository.findById(id);
+        User saved = userRepository.save(user);
+        logger.info("Created user {}", saved.getId());
+        return saved;
     }
 
     @Transactional(readOnly = true)
@@ -118,133 +79,94 @@ public class UserService implements UserDetailsService {
         return userRepository.findByUsername(username);
     }
 
-    @Transactional(readOnly = true)
-    public Optional<User> findByEmail(String email) {
-        return userRepository.findByEmail(email);
-    }
-
-    @Transactional
-    @CacheEvict(value = "users", key = "#user.id")
-    public User updateUser(User user, UserUpdateDto updateDto) {
-        logger.info("Updating user with ID: {}", user.getId());
-
-        if (updateDto.getFirstName() != null) {
-            user.setFirstName(updateDto.getFirstName());
+    public UserProfileDto updateProfile(UUID userId, UserUpdateDto update) {
+        User user = requireUser(userId);
+        if (update.getFirstName() != null) {
+            user.setFirstName(update.getFirstName());
         }
-        if (updateDto.getLastName() != null) {
-            user.setLastName(updateDto.getLastName());
+        if (update.getLastName() != null) {
+            user.setLastName(update.getLastName());
         }
-        if (updateDto.getEmail() != null && !updateDto.getEmail().equals(user.getEmail())) {
-            if (userRepository.existsByEmail(updateDto.getEmail())) {
-                throw new UserAlreadyExistsException("Email already exists: " + updateDto.getEmail());
+        if (update.getEmail() != null && !update.getEmail().equals(user.getEmail())) {
+            if (userRepository.existsByEmail(update.getEmail())) {
+                throw new UserAlreadyExistsException("Email already exists: " + update.getEmail());
             }
-            user.setEmail(updateDto.getEmail());
-            user.setEmailVerified(false); // Reset email verification
+            user.setEmail(update.getEmail());
+            user.setEmailVerified(false);
         }
-        if (updateDto.getAvatarUrl() != null) {
-            user.setAvatarUrl(updateDto.getAvatarUrl());
+        if (update.getAvatarUrl() != null) {
+            user.setAvatarUrl(update.getAvatarUrl());
         }
-
-        return userRepository.save(user);
+        return userMapper.toProfileDto(userRepository.save(user));
     }
 
-    @Transactional
-    @CacheEvict(value = "users", key = "#userId")
     public void deactivateUser(UUID userId) {
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new ResourceNotFoundException("User not found with ID: " + userId));
-        
-        user.setActive(false);
-        userRepository.save(user);
-        logger.info("User deactivated: {}", userId);
+        setActive(userId, false);
     }
 
-    @Transactional
-    @CacheEvict(value = "users", key = "#userId")
     public void activateUser(UUID userId) {
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new ResourceNotFoundException("User not found with ID: " + userId));
-        
-        user.setActive(true);
-        userRepository.save(user);
-        logger.info("User activated: {}", userId);
+        setActive(userId, true);
     }
 
-    @Transactional
+    private void setActive(UUID userId, boolean active) {
+        User user = requireUser(userId);
+        user.setActive(active);
+        userRepository.save(user);
+        logger.info("User {} is now {}", userId, active ? "active" : "inactive");
+    }
+
     public void updateLastLogin(User user) {
         user.setLastLogin(Instant.now());
         userRepository.save(user);
     }
 
-    @Transactional
-    @CacheEvict(value = "users", key = "#user.id")
-    public void verifyEmail(User user) {
-        user.setEmailVerified(true);
+    public void addRoleToUser(UUID userId, String roleName) {
+        User user = requireUser(userId);
+        user.addRole(requireRole(roleName));
         userRepository.save(user);
-        logger.info("Email verified for user: {}", user.getUsername());
+        logger.info("User {} got the role {}", userId, roleName);
     }
 
-    @Transactional(readOnly = true)
-    public List<User> findAllActiveUsers() {
-        return userRepository.findAllActiveUsers();
+    public void removeRoleFromUser(UUID userId, String roleName) {
+        User user = requireUser(userId);
+        user.removeRole(requireRole(roleName));
+        userRepository.save(user);
+        logger.info("User {} lost the role {}", userId, roleName);
     }
 
-    @Transactional(readOnly = true)
-    public List<User> findRecentlyActiveUsers(Instant since) {
-        return userRepository.findUsersLoginSince(since);
-    }
-
-    @Transactional(readOnly = true)
-    public Long countNewUsersInPeriod(Instant since) {
-        return userRepository.countNewUsersInPeriod(since);
-    }
-
-    @Transactional
-    public User addRoleToUser(UUID userId, String roleName) {
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new ResourceNotFoundException("User not found with ID: " + userId));
-        
-        Role role = roleRepository.findByName(roleName)
-                .orElseThrow(() -> new ResourceNotFoundException("Role not found: " + roleName));
-        
-        user.addRole(role);
-        return userRepository.save(user);
-    }
-
-    @Transactional
-    public User removeRoleFromUser(UUID userId, String roleName) {
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new ResourceNotFoundException("User not found with ID: " + userId));
-        
-        Role role = roleRepository.findByName(roleName)
-                .orElseThrow(() -> new ResourceNotFoundException("Role not found: " + roleName));
-        
-        user.removeRole(role);
-        return userRepository.save(user);
+    public void changePassword(User user, String newPassword) {
+        user.setPasswordHash(passwordEncoder.encode(newPassword));
+        userRepository.save(user);
+        logger.info("User {} changed the password", user.getId());
     }
 
     @Transactional(readOnly = true)
     public UserProfileDto getUserProfile(UUID userId) {
-        User user = userRepository.findById(userId)
+        return userMapper.toProfileDto(requireUser(userId));
+    }
+
+    @Transactional(readOnly = true)
+    public List<UserProfileDto> findActiveUsers() {
+        return userMapper.toProfileDtos(userRepository.findByIsActiveTrue());
+    }
+
+    @Transactional(readOnly = true)
+    public List<UserProfileDto> findUsersLoggedInSince(Instant since) {
+        return userMapper.toProfileDtos(userRepository.findByLastLoginGreaterThanEqual(since));
+    }
+
+    @Transactional(readOnly = true)
+    public long countUsersCreatedSince(Instant since) {
+        return userRepository.countByCreatedAtGreaterThanEqual(since);
+    }
+
+    private User requireUser(UUID userId) {
+        return userRepository.findById(userId)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found with ID: " + userId));
-        
-        return userMapper.toProfileDto(user);
     }
 
-    @Transactional
-    public void changePassword(User user, String newPassword) {
-        user.setPasswordHash(passwordEncoder.encode(newPassword));
-        userRepository.save(user);
-        logger.info("Password changed for user: {}", user.getUsername());
-    }
-
-    private void validateUserRegistration(UserRegistrationDto registrationDto) {
-        if (userRepository.existsByUsername(registrationDto.getUsername())) {
-            throw new UserAlreadyExistsException("Username already exists: " + registrationDto.getUsername());
-        }
-        
-        if (userRepository.existsByEmail(registrationDto.getEmail())) {
-            throw new UserAlreadyExistsException("Email already exists: " + registrationDto.getEmail());
-        }
+    private Role requireRole(String roleName) {
+        return roleRepository.findByName(roleName)
+                .orElseThrow(() -> new ResourceNotFoundException("Role not found: " + roleName));
     }
 }

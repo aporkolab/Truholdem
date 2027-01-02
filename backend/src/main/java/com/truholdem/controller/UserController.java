@@ -16,14 +16,14 @@ import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
-import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.web.bind.annotation.*;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
@@ -36,7 +36,7 @@ import java.util.UUID;
 @Tag(name = "User Management", description = "User profiles, admin controls, and role management")
 public class UserController {
 
-    private static final Logger logger = LoggerFactory.getLogger(UserController.class);
+    private static final int MAX_DAYS = 3650;
 
     private final UserService userService;
 
@@ -61,13 +61,8 @@ public class UserController {
             content = @Content(schema = @Schema(implementation = ErrorResponse.class))
         )
     })
-    public ResponseEntity<UserProfileDto> getCurrentUserProfile(@AuthenticationPrincipal UserDetails userDetails) {
-        logger.info("Profile request for user: {}", userDetails.getUsername());
-        
-        User user = (User) userDetails;
-        UserProfileDto profile = userService.getUserProfile(user.getId());
-        
-        return ResponseEntity.ok(profile);
+    public ResponseEntity<UserProfileDto> getCurrentUserProfile(@AuthenticationPrincipal User user) {
+        return ResponseEntity.ok(userService.getUserProfile(user.getId()));
     }
 
     @GetMapping("/profile/{userId}")
@@ -95,7 +90,6 @@ public class UserController {
     @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<UserProfileDto> getUserProfile(
             @Parameter(description = "UUID of the user") @PathVariable UUID userId) {
-        logger.info("Admin profile request for user ID: {}", userId);
         UserProfileDto profile = userService.getUserProfile(userId);
         return ResponseEntity.ok(profile);
     }
@@ -123,16 +117,9 @@ public class UserController {
         )
     })
     public ResponseEntity<UserProfileDto> updateProfile(
-            @AuthenticationPrincipal UserDetails userDetails,
+            @AuthenticationPrincipal User user,
             @Valid @RequestBody UserUpdateDto updateDto) {
-        
-        logger.info("Profile update request for user: {}", userDetails.getUsername());
-        
-        User user = (User) userDetails;
-        User updatedUser = userService.updateUser(user, updateDto);
-        UserProfileDto profile = userService.getUserProfile(updatedUser.getId());
-        
-        return ResponseEntity.ok(profile);
+        return ResponseEntity.ok(userService.updateProfile(user.getId(), updateDto));
     }
 
     @PostMapping("/{userId}/deactivate")
@@ -160,7 +147,6 @@ public class UserController {
     @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<MessageResponseDto> deactivateUser(
             @Parameter(description = "UUID of the user to deactivate") @PathVariable UUID userId) {
-        logger.info("Admin deactivate user request for user ID: {}", userId);
         userService.deactivateUser(userId);
         return ResponseEntity.ok(new MessageResponseDto("User deactivated successfully"));
     }
@@ -190,7 +176,6 @@ public class UserController {
     @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<MessageResponseDto> activateUser(
             @Parameter(description = "UUID of the user to activate") @PathVariable UUID userId) {
-        logger.info("Admin activate user request for user ID: {}", userId);
         userService.activateUser(userId);
         return ResponseEntity.ok(new MessageResponseDto("User activated successfully"));
     }
@@ -222,7 +207,6 @@ public class UserController {
             @Parameter(description = "UUID of the user") @PathVariable UUID userId,
             @Parameter(description = "Role name (e.g., ADMIN, USER)") @PathVariable String roleName) {
         
-        logger.info("Admin add role '{}' to user ID: {}", roleName, userId);
         userService.addRoleToUser(userId, roleName);
         return ResponseEntity.ok(new MessageResponseDto("Role added successfully"));
     }
@@ -254,7 +238,6 @@ public class UserController {
             @Parameter(description = "UUID of the user") @PathVariable UUID userId,
             @Parameter(description = "Role name to remove") @PathVariable String roleName) {
         
-        logger.info("Admin remove role '{}' from user ID: {}", roleName, userId);
         userService.removeRoleFromUser(userId, roleName);
         return ResponseEntity.ok(new MessageResponseDto("Role removed successfully"));
     }
@@ -270,12 +253,7 @@ public class UserController {
     })
     @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<List<UserProfileDto>> getActiveUsers() {
-        logger.info("Admin request for all active users");
-        List<User> activeUsers = userService.findAllActiveUsers();
-        List<UserProfileDto> profiles = activeUsers.stream()
-                .map(user -> userService.getUserProfile(user.getId()))
-                .toList();
-        return ResponseEntity.ok(profiles);
+        return ResponseEntity.ok(userService.findActiveUsers());
     }
 
     @GetMapping("/recent")
@@ -290,15 +268,8 @@ public class UserController {
     @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<List<UserProfileDto>> getRecentlyActiveUsers(
             @Parameter(description = "Number of days to look back", example = "7")
-            @RequestParam(defaultValue = "7") int days) {
-        
-        logger.info("Admin request for users active in last {} days", days);
-        Instant since = Instant.now().minusSeconds(days * 24 * 60 * 60);
-        List<User> recentUsers = userService.findRecentlyActiveUsers(since);
-        List<UserProfileDto> profiles = recentUsers.stream()
-                .map(user -> userService.getUserProfile(user.getId()))
-                .toList();
-        return ResponseEntity.ok(profiles);
+            @RequestParam(defaultValue = "7") @Min(1) @Max(MAX_DAYS) int days) {
+        return ResponseEntity.ok(userService.findUsersLoggedInSince(Instant.now().minus(Duration.ofDays(days))));
     }
 
     @GetMapping("/stats/new-users")
@@ -313,10 +284,7 @@ public class UserController {
     @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<Long> getNewUserCount(
             @Parameter(description = "Number of days to look back", example = "30")
-            @RequestParam(defaultValue = "30") int days) {
-        logger.info("Admin request for new user count in last {} days", days);
-        Instant since = Instant.now().minusSeconds(days * 24 * 60 * 60);
-        Long count = userService.countNewUsersInPeriod(since);
-        return ResponseEntity.ok(count);
+            @RequestParam(defaultValue = "30") @Min(1) @Max(MAX_DAYS) int days) {
+        return ResponseEntity.ok(userService.countUsersCreatedSince(Instant.now().minus(Duration.ofDays(days))));
     }
 }

@@ -1,7 +1,6 @@
 package com.truholdem.controller;
 
 import com.truholdem.config.OAuth2Config;
-import com.truholdem.config.api.ApiV1Config;
 import com.truholdem.dto.*;
 import com.truholdem.service.AuthService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -12,14 +11,11 @@ import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.web.bind.annotation.*;
 
-import java.util.HashMap;
 import java.util.Map;
 
 
@@ -27,8 +23,6 @@ import java.util.Map;
 @RequestMapping("/auth")
 @Tag(name = "Authentication", description = "User authentication, JWT token management, and session control")
 public class AuthController {
-
-    private static final Logger logger = LoggerFactory.getLogger(AuthController.class);
 
     private final AuthService authService;
     private final OAuth2Config oAuth2Config;
@@ -63,9 +57,7 @@ public class AuthController {
         )
     })
     public ResponseEntity<JwtResponseDto> login(@Valid @RequestBody LoginRequestDto loginRequest) {
-        logger.info("Login attempt for username: {}", loginRequest.getUsername());
-        JwtResponseDto response = authService.login(loginRequest);
-        return ResponseEntity.ok(response);
+        return ResponseEntity.ok(authService.login(loginRequest));
     }
 
     @PostMapping("/register")
@@ -75,9 +67,9 @@ public class AuthController {
             Register a new user account.
             
             **Requirements:**
-            - Username: 3-50 characters, unique
+            - Username: 3-50 characters without spaces and @, unique
             - Email: Valid email format, unique
-            - Password: Minimum 8 characters
+            - Password: 8-72 characters
             """
     )
     @ApiResponses({
@@ -98,15 +90,13 @@ public class AuthController {
         )
     })
     public ResponseEntity<MessageResponseDto> register(@Valid @RequestBody UserRegistrationDto registrationRequest) {
-        logger.info("Registration attempt for username: {}", registrationRequest.getUsername());
-        MessageResponseDto response = authService.register(registrationRequest);
-        return ResponseEntity.ok(response);
+        return ResponseEntity.ok(authService.register(registrationRequest));
     }
 
     @PostMapping("/refresh")
     @Operation(
         summary = "Refresh JWT token",
-        description = "Exchange a valid refresh token for a new access token pair"
+        description = "Exchange a valid refresh token for a new access token"
     )
     @ApiResponses({
         @ApiResponse(
@@ -121,15 +111,13 @@ public class AuthController {
         )
     })
     public ResponseEntity<JwtResponseDto> refreshToken(@Valid @RequestBody TokenRefreshRequestDto request) {
-        logger.debug("Token refresh request received");
-        JwtResponseDto response = authService.refreshToken(request);
-        return ResponseEntity.ok(response);
+        return ResponseEntity.ok(authService.refreshToken(request));
     }
 
     @PostMapping("/logout")
     @Operation(
         summary = "User logout",
-        description = "Logout current session and invalidate refresh token"
+        description = "Ends the session of the refresh token in the body, or every session of the user without a body"
     )
     @SecurityRequirement(name = "bearerAuth")
     @ApiResponses({
@@ -144,13 +132,14 @@ public class AuthController {
             content = @Content(schema = @Schema(implementation = ErrorResponse.class))
         )
     })
-    public ResponseEntity<MessageResponseDto> logout(@AuthenticationPrincipal UserDetails userDetails) {
+    public ResponseEntity<MessageResponseDto> logout(
+            @AuthenticationPrincipal UserDetails userDetails,
+            @RequestBody(required = false) LogoutRequest request) {
         if (userDetails == null) {
             return ResponseEntity.status(401).body(new MessageResponseDto("User not authenticated"));
         }
-        logger.info("Logout request for user: {}", userDetails.getUsername());
-        MessageResponseDto response = authService.logout(userDetails.getUsername());
-        return ResponseEntity.ok(response);
+        String refreshToken = request == null ? null : request.refreshToken();
+        return ResponseEntity.ok(authService.logout(userDetails.getUsername(), refreshToken));
     }
 
     @PostMapping("/logout-all")
@@ -172,9 +161,7 @@ public class AuthController {
         )
     })
     public ResponseEntity<MessageResponseDto> logoutAllDevices(@AuthenticationPrincipal UserDetails userDetails) {
-        logger.info("Logout all devices request for user: {}", userDetails.getUsername());
-        MessageResponseDto response = authService.logoutAllDevices(userDetails.getUsername());
-        return ResponseEntity.ok(response);
+        return ResponseEntity.ok(authService.logoutAllDevices(userDetails.getUsername()));
     }
 
     @PostMapping("/change-password")
@@ -203,9 +190,7 @@ public class AuthController {
     public ResponseEntity<MessageResponseDto> changePassword(
             @AuthenticationPrincipal UserDetails userDetails,
             @Valid @RequestBody ChangePasswordRequestDto request) {
-        logger.info("Password change request for user: {}", userDetails.getUsername());
-        MessageResponseDto response = authService.changePassword(userDetails.getUsername(), request);
-        return ResponseEntity.ok(response);
+        return ResponseEntity.ok(authService.changePassword(userDetails.getUsername(), request));
     }
 
     @GetMapping("/validate")
@@ -230,7 +215,6 @@ public class AuthController {
         if (userDetails == null) {
             return ResponseEntity.status(401).body(new MessageResponseDto("Token is invalid or expired"));
         }
-        logger.debug("Token validation request for user: {}", userDetails.getUsername());
         return ResponseEntity.ok(new MessageResponseDto("Token is valid"));
     }
 
@@ -243,10 +227,9 @@ public class AuthController {
         responseCode = "200",
         description = "OAuth2 provider availability"
     )
-    public ResponseEntity<Map<String, Object>> getOAuth2Providers() {
-        Map<String, Object> response = new HashMap<>();
-        response.put("google", oAuth2Config.isGoogleConfigured());
-        response.put("github", oAuth2Config.isGithubConfigured());
-        return ResponseEntity.ok(response);
+    public ResponseEntity<Map<String, Boolean>> getOAuth2Providers() {
+        return ResponseEntity.ok(Map.of(
+                "google", oAuth2Config.isGoogleConfigured(),
+                "github", oAuth2Config.isGithubConfigured()));
     }
 }
