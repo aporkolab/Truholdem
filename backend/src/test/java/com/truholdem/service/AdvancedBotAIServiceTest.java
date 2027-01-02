@@ -27,6 +27,8 @@ import com.truholdem.model.Suit;
 import com.truholdem.model.Value;
 import com.truholdem.service.AdvancedBotAIService.BotDecision;
 import com.truholdem.service.AdvancedBotAIService.BotPersonality;
+import com.truholdem.service.AdvancedBotAIService.OpponentModel;
+import com.truholdem.service.AdvancedBotAIService.Turn;
 
 @ExtendWith(MockitoExtension.class)
 @DisplayName("AdvancedBotAIService Tests")
@@ -1291,61 +1293,83 @@ class AdvancedBotAIServiceTest {
     @DisplayName("7. Opponent Modeling Tests")
     class OpponentModelingTests {
 
-        @Test
-        @DisplayName("Should record bet action")
-        void shouldRecordBetAction() {
-            UUID playerId = UUID.randomUUID();
-            
-            assertDoesNotThrow(() -> 
-                    botAIService.recordOpponentAction(playerId, "BET", 50, 100));
+        private final UUID opponent = UUID.randomUUID();
+
+        private void record(UUID playerId, PlayerAction action, int times) {
+            for (int i = 0; i < times; i++) {
+                botAIService.recordOpponentAction(playerId, action);
+            }
         }
 
         @Test
-        @DisplayName("Should record raise action")
-        void shouldRecordRaiseAction() {
-            UUID playerId = UUID.randomUUID();
-            
-            assertDoesNotThrow(() -> 
-                    botAIService.recordOpponentAction(playerId, "RAISE", 100, 200));
+        @DisplayName("Unknown opponents count as average")
+        void unknownOpponentsAreAverage() {
+            OpponentModel model = botAIService.getModel(opponent);
+
+            assertEquals(OpponentModel.USUAL_AGGRESSION_FACTOR, model.getAggressionFactor());
+            assertEquals(OpponentModel.USUAL_FOLD_FREQUENCY, model.getFoldFrequency());
         }
 
         @Test
-        @DisplayName("Should record call action")
-        void shouldRecordCallAction() {
-            UUID playerId = UUID.randomUUID();
-            
-            assertDoesNotThrow(() -> 
-                    botAIService.recordOpponentAction(playerId, "CALL", 50, 150));
+        @DisplayName("A few actions say nothing yet")
+        void fewActionsSayNothing() {
+            record(opponent, PlayerAction.RAISE, 9);
+
+            assertEquals(OpponentModel.USUAL_AGGRESSION_FACTOR, botAIService.getModel(opponent).getAggressionFactor());
+
+            record(opponent, PlayerAction.RAISE, 1);
+
+            assertEquals(10, botAIService.getModel(opponent).getAggressionFactor());
         }
 
         @Test
-        @DisplayName("Should record fold action")
-        void shouldRecordFoldAction() {
-            UUID playerId = UUID.randomUUID();
-            
-            assertDoesNotThrow(() -> 
-                    botAIService.recordOpponentAction(playerId, "FOLD", 0, 100));
+        @DisplayName("Aggression is the number of bets and raises per call")
+        void aggressionFactor() {
+            record(opponent, PlayerAction.BET, 3);
+            record(opponent, PlayerAction.RAISE, 2);
+            record(opponent, PlayerAction.ALL_IN, 1);
+            record(opponent, PlayerAction.CALL, 2);
+            record(opponent, PlayerAction.CHECK, 4);
+
+            assertEquals(3, botAIService.getModel(opponent).getAggressionFactor());
         }
 
         @Test
-        @DisplayName("Should reset opponent models")
-        void shouldResetOpponentModels() {
-            UUID playerId = UUID.randomUUID();
-            botAIService.recordOpponentAction(playerId, "BET", 50, 100);
-            
-            assertDoesNotThrow(() -> botAIService.resetOpponentModels());
+        @DisplayName("Fold frequency is the share of folds in all actions")
+        void foldFrequency() {
+            record(opponent, PlayerAction.FOLD, 6);
+            record(opponent, PlayerAction.CALL, 2);
+            record(opponent, PlayerAction.CHECK, 4);
+
+            assertEquals(0.5, botAIService.getModel(opponent).getFoldFrequency());
         }
 
         @Test
-        @DisplayName("Should track multiple opponents")
-        void shouldTrackMultipleOpponents() {
-            UUID player1 = UUID.randomUUID();
-            UUID player2 = UUID.randomUUID();
-            
-            assertDoesNotThrow(() -> {
-                botAIService.recordOpponentAction(player1, "BET", 50, 100);
-                botAIService.recordOpponentAction(player2, "CALL", 50, 150);
-            });
+        @DisplayName("Every opponent is judged separately")
+        void opponentsAreSeparate() {
+            UUID other = UUID.randomUUID();
+            record(opponent, PlayerAction.RAISE, 20);
+            record(other, PlayerAction.CALL, 20);
+
+            assertEquals(20, botAIService.getModel(opponent).getAggressionFactor());
+            assertEquals(0, botAIService.getModel(other).getAggressionFactor());
+        }
+
+        @Test
+        @DisplayName("Bots bluff more against opponents who fold often")
+        void bluffsMoreAgainstThoseWhoFold() {
+            Game game = createGameWithPlayers(2);
+            Player bot = game.getPlayers().get(1);
+            Player villain = game.getPlayers().getFirst();
+            bot.getHand().addAll(createHand(Value.SEVEN, Suit.HEARTS, Value.TWO, Suit.SPADES));
+            Turn turn = new Turn(game, bot, BotPersonality.LOOSE_AGGRESSIVE, 0.1, 0, 3);
+            double usual = botAIService.getBluffChance(turn);
+
+            record(villain.getId(), PlayerAction.FOLD, 12);
+            double againstFolder = botAIService.getBluffChance(turn);
+
+            assertTrue(usual > 0);
+            assertTrue(againstFolder > usual, againstFolder + " should be more than " + usual);
         }
     }
 
