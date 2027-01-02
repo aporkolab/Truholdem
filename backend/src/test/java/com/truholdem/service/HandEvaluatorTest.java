@@ -988,39 +988,36 @@ class HandEvaluatorTest {
         }
 
         @Test
-        @DisplayName("Empty hole cards returns null - not exactly 7 cards")
-        void emptyHoleCardsReturnsNull() {
+        @DisplayName("Empty hole cards are rejected - not exactly 7 cards")
+        void emptyHoleCardsAreRejected() {
             List<Card> holeCards = new ArrayList<>();
             List<Card> community = cards("Ah", "Kd", "Qc", "Js", "Th"); 
-            
-            
-            HandRanking result = handEvaluator.evaluate(holeCards, community);
-            
-            assertThat(result).isNull();
+
+            assertThatThrownBy(() -> handEvaluator.evaluate(holeCards, community))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("7 cards");
         }
 
         @Test
-        @DisplayName("Less than 7 cards returns null")
-        void lessThan7CardsReturnsNull() {
+        @DisplayName("Less than 7 cards are rejected")
+        void lessThan7CardsAreRejected() {
             List<Card> holeCards = cards("Ah", "Kd"); 
             List<Card> community = cards("Qc", "Js", "Th", "9s"); 
-            
-            
-            HandRanking result = handEvaluator.evaluate(holeCards, community);
-            
-            assertThat(result).isNull();
+
+            assertThatThrownBy(() -> handEvaluator.evaluate(holeCards, community))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("7 cards");
         }
 
         @Test
-        @DisplayName("More than 7 cards returns null")
-        void moreThan7CardsReturnsNull() {
+        @DisplayName("More than 7 cards are rejected")
+        void moreThan7CardsAreRejected() {
             List<Card> holeCards = cards("Ah", "Kd", "Qc"); 
             List<Card> community = cards("Js", "Th", "9s", "8h", "7d"); 
-            
-            
-            HandRanking result = handEvaluator.evaluate(holeCards, community);
-            
-            assertThat(result).isNull();
+
+            assertThatThrownBy(() -> handEvaluator.evaluate(holeCards, community))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("7 cards");
         }
 
         @Test
