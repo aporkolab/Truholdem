@@ -3,6 +3,7 @@ package com.truholdem.controller;
 import com.truholdem.config.api.ApiV1Config;
 import com.truholdem.dto.ErrorResponse;
 import com.truholdem.model.HandHistory;
+import com.truholdem.model.User;
 import com.truholdem.service.HandHistoryService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -12,8 +13,12 @@ import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import org.springframework.data.domain.Page;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -78,11 +83,21 @@ public class HandHistoryController {
     public ResponseEntity<Page<HandHistory>> getGameHistoryPaged(
             @Parameter(description = "UUID of the game") @PathVariable UUID gameId,
             @Parameter(description = "Page number (0-based)", example = "0")
-            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "0") @Min(0) int page,
             @Parameter(description = "Page size", example = "20")
-            @RequestParam(defaultValue = "20") int size) {
+            @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size) {
         Page<HandHistory> history = handHistoryService.getGameHistory(gameId, page, size);
         return ResponseEntity.ok(history);
+    }
+
+    @GetMapping("/mine")
+    @Operation(
+        summary = "Get my own hands",
+        description = "The last 50 hands that the logged-in user played, newest first"
+    )
+    @ApiResponse(responseCode = "200", description = "History retrieved successfully")
+    public ResponseEntity<List<HandHistory>> getOwnHistory(@AuthenticationPrincipal User user) {
+        return ResponseEntity.ok(handHistoryService.getUserHistory(user.getId()));
     }
 
     @GetMapping("/player/{playerId}")
@@ -174,15 +189,16 @@ public class HandHistoryController {
     }
 
     @DeleteMapping("/game/{gameId}")
+    @PreAuthorize("hasRole('ADMIN')")
     @Operation(
         summary = "Delete all history for a game",
-        description = "Permanently delete all hand histories for a specific game. **This action cannot be undone.**"
+        description = "Permanently delete the finished hands of a game. Only for admins. **This action cannot be undone.**"
     )
     @ApiResponses({
         @ApiResponse(responseCode = "204", description = "History deleted successfully"),
         @ApiResponse(
-            responseCode = "404",
-            description = "Game not found",
+            responseCode = "403",
+            description = "Not an admin",
             content = @Content(schema = @Schema(implementation = ErrorResponse.class))
         )
     })

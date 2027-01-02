@@ -2,15 +2,13 @@ package com.truholdem.model;
 
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
-import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
-import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
-import com.fasterxml.jackson.annotation.JsonIgnore;
-import com.fasterxml.jackson.annotation.JsonManagedReference;
-import com.fasterxml.jackson.annotation.JsonProperty;
 
 import jakarta.persistence.CascadeType;
 import jakarta.persistence.CollectionTable;
@@ -25,7 +23,6 @@ import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.Index;
 import jakarta.persistence.JoinColumn;
-import jakarta.persistence.MapKeyColumn;
 import jakarta.persistence.OneToMany;
 import jakarta.persistence.OrderBy;
 import jakarta.persistence.OrderColumn;
@@ -47,7 +44,6 @@ public class Game {
     private UUID id;
 
     @Version
-    @JsonIgnore
     private Long version;
 
     @Column(updatable = false)
@@ -67,7 +63,6 @@ public class Game {
     }
 
     @OneToMany(mappedBy = "game", cascade = CascadeType.ALL, orphanRemoval = true, fetch = FetchType.EAGER)
-    @JsonManagedReference
     @OrderBy("seatPosition ASC")
     private List<Player> players = new ArrayList<>();
 
@@ -104,33 +99,25 @@ public class Game {
     @CollectionTable(name = "game_winner_ids", joinColumns = @JoinColumn(name = "game_id"))
     private List<UUID> winnerIds = new ArrayList<>();
 
-    @JsonProperty("isFinished")
     private boolean isFinished;
 
     private int handNumber;
-
-    @OneToMany(mappedBy = "game", cascade = CascadeType.ALL, orphanRemoval = true, fetch = FetchType.EAGER)
-    private List<SidePot> sidePots = new ArrayList<>();
 
     private int lastRaiseAmount;
 
     private int minRaiseAmount;
 
-    // Showdown order tracking - who was the last aggressor (bet/raise)
+    /** Who bet or raised last on this street. */
     private UUID lastAggressorId;
 
-    // Dead button tracking - the seat position where button should be (even if player eliminated)
+    /**
+     * Seats of the button and the blinds. A seat can be empty after an elimination: that is a dead
+     * button or a dead small blind.
+     */
     private int buttonSeatPosition;
-
-    // Track if we're in a dead button situation
+    private Integer smallBlindSeat;
+    private Integer bigBlindSeat;
     private boolean deadButton;
-
-    // Track missed blinds for returning players (seat position -> missed blind amount)
-    @ElementCollection(fetch = FetchType.EAGER)
-    @CollectionTable(name = "game_missed_blinds", joinColumns = @JoinColumn(name = "game_id"))
-    @MapKeyColumn(name = "seat_position")
-    @Column(name = "missed_amount")
-    private Map<Integer, Integer> missedBlinds = new HashMap<>();
 
     public Game() {
         this.smallBlind = 10;
@@ -265,7 +252,6 @@ public class Game {
         this.winnerIds = winnerIds;
     }
 
-    @JsonProperty("isFinished")
     public boolean isFinished() {
         return isFinished;
     }
@@ -280,18 +266,6 @@ public class Game {
 
     public void setHandNumber(int handNumber) {
         this.handNumber = handNumber;
-    }
-
-    public List<SidePot> getSidePots() {
-        return sidePots;
-    }
-
-    public void setSidePots(List<SidePot> sidePots) {
-        this.sidePots = sidePots;
-    }
-
-    public void addSidePot(SidePot sidePot) {
-        this.sidePots.add(sidePot);
     }
 
     public int getLastRaiseAmount() {
@@ -317,25 +291,57 @@ public class Game {
         return players.get(currentPlayerIndex);
     }
 
-    public List<Player> getActivePlayers() {
-        return players.stream()
-                .filter(p -> !p.isFolded() && p.getChips() >= 0)
-                .collect(Collectors.toCollection(ArrayList::new));
-
+    /** Whether the last hand left all the chips to one player, so that no other hand can follow. */
+    public boolean isOver() {
+        return isFinished && players.stream().filter(p -> p.getChips() > 0).count() < 2;
     }
 
     public List<Player> getPlayersStillInHand() {
-        return players.stream()
-                .filter(p -> !p.isFolded())
-                .collect(Collectors.toCollection(ArrayList::new));
+        return players.stream().filter(p -> !p.isFolded()).toList();
     }
 
-    public int getTotalPot() {
-        int total = currentPot;
-        for (SidePot sidePot : sidePots) {
-            total += sidePot.getAmount();
+    public Optional<Player> findPlayer(UUID playerId) {
+        return players.stream()
+                .filter(p -> p.getId().equals(playerId))
+                .findFirst();
+    }
+
+    public void addToPot(int amount) {
+        currentPot += amount;
+    }
+
+    /**
+     * Gives the part of the highest bet that nobody matched back to the player who made it.
+     */
+    public void returnUncalledBet() {
+        List<Player> byBet = players.stream()
+                .sorted(Comparator.comparingInt(Player::getTotalBetInRound).reversed())
+                .limit(2)
+                .toList();
+        if (byBet.size() < 2 || byBet.getFirst().isFolded()) {
+            return;
         }
-        return total;
+        int uncalled = byBet.getFirst().getTotalBetInRound() - byBet.getLast().getTotalBetInRound();
+        if (uncalled > 0) {
+            byBet.getFirst().takeBack(uncalled);
+            currentPot -= uncalled;
+        }
+    }
+
+    /**
+     * The main pot and the side pots. Empty once the hand is over and the chips are paid out.
+     */
+    public List<Pot> getPots() {
+        return Pot.split(players, currentPot);
+    }
+
+    /**
+     * Whether the player may raise. A player who has already acted may not, when the all-ins since
+     * then were too small to count as a raise.
+     */
+    public boolean isRaiseAllowed(Player player) {
+        return player.canAct()
+                && (!player.hasActed() || currentBet - player.getBetAmount() >= minRaiseAmount);
     }
 
     public void resetForNewHand() {
@@ -347,14 +353,12 @@ public class Game {
         this.winningHandDescription = null;
         this.winnerIds.clear();
         this.isFinished = false;
-        this.sidePots.clear();
         this.lastRaiseAmount = bigBlind;
         this.minRaiseAmount = bigBlind;
         this.lastAggressorId = null;
         this.handNumber++;
 
-        // Advance button position with dead button logic
-        advanceButtonPosition();
+        moveButtonAndBlinds();
 
         for (Player player : players) {
             player.clearHand();
@@ -367,55 +371,70 @@ public class Game {
     }
 
     /**
-     * Advances the button position according to official poker dead button rules.
-     * The button moves to the next clockwise seat position that has an active player.
-     * If a player was eliminated in the button position, the button is "dead" for that round.
+     * Puts the button on the dealer's seat and the blinds on the next ones, for the first hand.
      */
-    private void advanceButtonPosition() {
+    public void placeButtonAndBlinds() {
+        buttonSeatPosition = players.get(dealerPosition % players.size()).getSeatPosition();
+        deadButton = false;
+        smallBlindSeat = players.size() == 2 ? buttonSeatPosition : seatAfter(buttonSeatPosition);
+        bigBlindSeat = seatAfter(smallBlindSeat);
+    }
+
+    /**
+     * Dead button rule: the big blind moves to the next player, the small blind to the seat that had
+     * the big blind and the button to the seat that had the small blind, even if that player is out.
+     * Nobody skips a blind or pays one twice this way.
+     */
+    private void moveButtonAndBlinds() {
         if (players.isEmpty()) {
             return;
         }
-
-        // Move button seat position to next seat (clockwise)
-        int maxSeatPosition = players.stream()
-                .mapToInt(Player::getSeatPosition)
-                .max()
-                .orElse(0);
-
-        int nextButtonSeat = (buttonSeatPosition + 1) % (maxSeatPosition + 1);
-
-        // Find if there's a player at this seat position
-        Player playerAtButton = players.stream()
-                .filter(p -> p.getSeatPosition() == nextButtonSeat && p.getChips() > 0)
-                .findFirst()
-                .orElse(null);
-
-        if (playerAtButton != null) {
-            // Normal case: player exists at button position
-            buttonSeatPosition = nextButtonSeat;
-            dealerPosition = players.indexOf(playerAtButton);
-            deadButton = false;
-        } else {
-            // Dead button: no player at this seat, button stays here but we use next active player
-            buttonSeatPosition = nextButtonSeat;
-            deadButton = true;
-
-            // Find next active player clockwise for actual dealer duties
-            for (int i = 1; i <= maxSeatPosition + 1; i++) {
-                int checkSeat = (nextButtonSeat + i) % (maxSeatPosition + 1);
-                Player nextPlayer = players.stream()
-                        .filter(p -> p.getSeatPosition() == checkSeat && p.getChips() > 0)
-                        .findFirst()
-                        .orElse(null);
-                if (nextPlayer != null) {
-                    dealerPosition = players.indexOf(nextPlayer);
-                    break;
-                }
-            }
+        if (smallBlindSeat == null || bigBlindSeat == null) {
+            smallBlindSeat = seatAfter(buttonSeatPosition);
+            bigBlindSeat = seatAfter(smallBlindSeat);
         }
+        int lastBigBlindSeat = bigBlindSeat;
+        bigBlindSeat = seatAfter(lastBigBlindSeat);
+        if (players.size() == 2) {
+            // Heads-up the button is the small blind
+            smallBlindSeat = seatAfter(bigBlindSeat);
+            buttonSeatPosition = smallBlindSeat;
+        } else {
+            buttonSeatPosition = smallBlindSeat;
+            smallBlindSeat = lastBigBlindSeat;
+        }
+        deadButton = playerAtSeat(buttonSeatPosition).isEmpty();
+        dealerPosition = players.indexOf(playerAtOrBefore(buttonSeatPosition));
     }
 
-    // Getters and setters for new poker rule fields
+    /** The player who posts the small blind, if that seat is not empty. */
+    public Optional<Player> getSmallBlindPlayer() {
+        return smallBlindSeat == null ? Optional.empty() : playerAtSeat(smallBlindSeat);
+    }
+
+    public Optional<Player> getBigBlindPlayer() {
+        return bigBlindSeat == null ? Optional.empty() : playerAtSeat(bigBlindSeat);
+    }
+
+    private Optional<Player> playerAtSeat(int seat) {
+        return players.stream().filter(p -> p.getSeatPosition() == seat).findFirst();
+    }
+
+    /** The next occupied seat clockwise. */
+    private int seatAfter(int seat) {
+        return players.stream()
+                .mapToInt(Player::getSeatPosition)
+                .filter(s -> s > seat)
+                .min()
+                .orElseGet(() -> players.stream().mapToInt(Player::getSeatPosition).min().orElse(0));
+    }
+
+    private Player playerAtOrBefore(int seat) {
+        return players.stream()
+                .filter(p -> p.getSeatPosition() <= seat)
+                .max(Comparator.comparingInt(Player::getSeatPosition))
+                .orElseGet(() -> Collections.max(players, Comparator.comparingInt(Player::getSeatPosition)));
+    }
 
     public UUID getLastAggressorId() {
         return lastAggressorId;
@@ -441,37 +460,27 @@ public class Game {
         this.deadButton = deadButton;
     }
 
-    public Map<Integer, Integer> getMissedBlinds() {
-        return missedBlinds;
-    }
-
-    public void setMissedBlinds(Map<Integer, Integer> missedBlinds) {
-        this.missedBlinds = missedBlinds;
-    }
-
-    public void addMissedBlind(int seatPosition, int amount) {
-        this.missedBlinds.merge(seatPosition, amount, Integer::sum);
-    }
-
-    public int getMissedBlindAmount(int seatPosition) {
-        return this.missedBlinds.getOrDefault(seatPosition, 0);
-    }
-
-    public void clearMissedBlind(int seatPosition) {
-        this.missedBlinds.remove(seatPosition);
+    /** The players who are still in the hand, clockwise from the left of the button. */
+    public List<Player> getPlayersLeftOfButton() {
+        return stillInHandFrom(dealerPosition + 1);
     }
 
     /**
-     * Get the player who was the last aggressor (bet/raise) for showdown order.
+     * The players who are still in the hand in the order in which they show their cards: whoever bet
+     * or raised last on the final street starts, or the first player after the button.
      */
-    public Player getLastAggressor() {
-        if (lastAggressorId == null) {
-            return null;
-        }
-        return players.stream()
-                .filter(p -> p.getId().equals(lastAggressorId))
-                .findFirst()
-                .orElse(null);
+    public List<Player> getShowdownOrder() {
+        return findPlayer(lastAggressorId)
+                .filter(player -> !player.isFolded())
+                .map(player -> stillInHandFrom(players.indexOf(player)))
+                .orElseGet(this::getPlayersLeftOfButton);
+    }
+
+    private List<Player> stillInHandFrom(int index) {
+        return IntStream.range(0, players.size())
+                .mapToObj(step -> players.get((index + step) % players.size()))
+                .filter(player -> !player.isFolded())
+                .toList();
     }
 
     public Long getVersion() {

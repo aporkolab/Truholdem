@@ -11,9 +11,12 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.util.*;
+import java.time.LocalDateTime;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
-
 
 @Service
 @Transactional
@@ -24,230 +27,147 @@ public class AchievementService {
     private final AchievementRepository achievementRepository;
     private final PlayerAchievementRepository playerAchievementRepository;
     private final PlayerStatisticsRepository statsRepository;
-    private final GameNotificationService notificationService;
 
     public AchievementService(
             AchievementRepository achievementRepository,
             PlayerAchievementRepository playerAchievementRepository,
-            PlayerStatisticsRepository statsRepository,
-            GameNotificationService notificationService) {
+            PlayerStatisticsRepository statsRepository) {
         this.achievementRepository = achievementRepository;
         this.playerAchievementRepository = playerAchievementRepository;
         this.statsRepository = statsRepository;
-        this.notificationService = notificationService;
     }
 
-    
-
-    
     public List<Achievement> checkAndUnlockAchievements(String playerName) {
-        Optional<PlayerStatistics> optStats = statsRepository.findByPlayerName(playerName);
-        if (optStats.isEmpty()) {
-            return Collections.emptyList();
-        }
+        return statsRepository.findAndLockByPlayerName(playerName).map(this::unlockEarned).orElse(List.of());
+    }
 
-        PlayerStatistics stats = optStats.get();
-        List<Achievement> newlyUnlocked = new ArrayList<>();
-
-
-        List<Achievement> allAchievements = achievementRepository.findAll();
-
-        Set<UUID> alreadyUnlockedIds = playerAchievementRepository.findByPlayerStats(stats)
-                .stream()
-                .map(pa -> pa.getAchievement().getId())
+    /**
+     * Unlocks every achievement that these statistics qualify for.
+     *
+     * @return the new ones
+     */
+    public List<Achievement> unlockEarned(PlayerStatistics stats) {
+        Set<UUID> unlocked = playerAchievementRepository.findByPlayerStats(stats).stream()
+                .map(unlock -> unlock.getAchievement().getId())
                 .collect(Collectors.toSet());
-
-        for (Achievement achievement : allAchievements) {
-
-            if (alreadyUnlockedIds.contains(achievement.getId())) {
-                continue;
-            }
-
-
-            if (achievement.checkRequirement(stats)) {
-                unlockAchievement(stats, achievement);
-                newlyUnlocked.add(achievement);
-                logger.info("Player {} unlocked achievement: {}", playerName, achievement.getName());
-            }
+        List<Achievement> earned = achievementRepository.findAll().stream()
+                .filter(achievement -> !unlocked.contains(achievement.getId()))
+                .filter(achievement -> achievement.checkRequirement(stats))
+                .toList();
+        for (Achievement achievement : earned) {
+            playerAchievementRepository.save(new PlayerAchievement(stats, achievement));
+            logger.info("Achievement {} unlocked", achievement.getCode());
         }
-
-        return newlyUnlocked;
+        return earned;
     }
 
-    
-    private void unlockAchievement(PlayerStatistics stats, Achievement achievement) {
-        PlayerAchievement playerAchievement = new PlayerAchievement(stats, achievement);
-        playerAchievementRepository.save(playerAchievement);
-
-        
-        logger.debug("Achievement {} unlocked for {}", achievement.getCode(), stats.getPlayerName());
-    }
-
-    
-
-    
     @Transactional(readOnly = true)
     public List<Achievement> getAllAchievements() {
         return achievementRepository.findAll();
     }
 
-    
     @Transactional(readOnly = true)
     public List<Achievement> getVisibleAchievements() {
         return achievementRepository.findByIsHiddenFalse();
     }
 
-    
     @Transactional(readOnly = true)
     public List<Achievement> getAchievementsByCategory(String category) {
         return achievementRepository.findByCategory(category);
     }
 
-    
     @Transactional(readOnly = true)
-    public List<PlayerAchievement> getPlayerAchievements(String playerName) {
-        Optional<PlayerStatistics> optStats = statsRepository.findByPlayerName(playerName);
-        if (optStats.isEmpty()) {
-            return Collections.emptyList();
-        }
-
-        return playerAchievementRepository.findByPlayerStatsIdOrderByUnlockedAtDesc(optStats.get().getId());
+    public List<UnlockedAchievement> getPlayerAchievements(String playerName) {
+        return statsRepository.findByPlayerName(playerName).map(this::findUnlocked).orElse(List.of());
     }
 
-    
+    @Transactional(readOnly = true)
+    public List<UnlockedAchievement> getRecentUnlocks() {
+        return playerAchievementRepository.findTop20ByOrderByUnlockedAtDesc().stream()
+                .map(UnlockedAchievement::new)
+                .toList();
+    }
+
+    private List<UnlockedAchievement> findUnlocked(PlayerStatistics stats) {
+        return playerAchievementRepository.findByPlayerStatsIdOrderByUnlockedAtDesc(stats.getId()).stream()
+                .map(UnlockedAchievement::new)
+                .toList();
+    }
+
+    /** The unlocked ones first, then those that are closest to it. */
     @Transactional(readOnly = true)
     public List<AchievementProgress> getPlayerProgress(String playerName) {
-        Optional<PlayerStatistics> optStats = statsRepository.findByPlayerName(playerName);
-        if (optStats.isEmpty()) {
-            return Collections.emptyList();
+        PlayerStatistics stats = statsRepository.findByPlayerName(playerName).orElse(null);
+        if (stats == null) {
+            return List.of();
         }
-
-        PlayerStatistics stats = optStats.get();
-        List<Achievement> allAchievements = achievementRepository.findByIsHiddenFalse();
-        Set<UUID> unlockedIds = playerAchievementRepository.findByPlayerStats(stats).stream()
-            .map(pa -> pa.getAchievement().getId())
-            .collect(Collectors.toSet());
-
-        List<AchievementProgress> progressList = new ArrayList<>();
-
-        for (Achievement achievement : allAchievements) {
-            boolean isUnlocked = unlockedIds.contains(achievement.getId());
-            int currentProgress = getCurrentProgress(stats, achievement.getRequirementType());
-            int required = achievement.getRequirementValue();
-            int progressPercentage = required > 0
-                    ? Math.min(100, (int) ((double) currentProgress / required * 100))
-                    : (isUnlocked ? 100 : 0);
-
-            progressList.add(new AchievementProgress(
-                achievement,
-                isUnlocked,
-                currentProgress,
-                required,
-                progressPercentage
-            ));
-        }
-
-        
-        progressList.sort((a, b) -> {
-            if (a.isUnlocked() != b.isUnlocked()) {
-                return a.isUnlocked() ? -1 : 1;
-            }
-            return Integer.compare(b.progressPercentage(), a.progressPercentage());
-        });
-
-        return progressList;
+        Set<UUID> unlocked = playerAchievementRepository.findByPlayerStats(stats).stream()
+                .map(unlock -> unlock.getAchievement().getId())
+                .collect(Collectors.toSet());
+        return achievementRepository.findByIsHiddenFalse().stream()
+                .map(achievement -> AchievementProgress.of(achievement, unlocked.contains(achievement.getId()), stats))
+                .sorted(Comparator.comparing(AchievementProgress::isUnlocked)
+                        .thenComparing(AchievementProgress::progressPercentage)
+                        .reversed())
+                .toList();
     }
 
-    private int getCurrentProgress(PlayerStatistics stats, String requirementType) {
-        if (requirementType == null) return 0;
-
-        return switch (requirementType) {
-            case "HANDS_WON" -> stats.getHandsWon();
-            case "HANDS_PLAYED" -> stats.getHandsPlayed();
-            case "BIGGEST_POT" -> stats.getBiggestPotWon();
-            case "WIN_STREAK" -> stats.getLongestWinStreak();
-            case "ALL_INS_WON" -> stats.getAllInsWon();
-            case "SHOWDOWNS_WON" -> stats.getShowdownsWon();
-            case "TOTAL_SESSIONS" -> stats.getTotalSessions();
-            default -> 0;
-        };
-    }
-
-    
     @Transactional(readOnly = true)
     public int getPlayerTotalPoints(String playerName) {
-        Optional<PlayerStatistics> optStats = statsRepository.findByPlayerName(playerName);
-        if (optStats.isEmpty()) {
-            return 0;
-        }
-
-        Integer points = playerAchievementRepository.getTotalPointsByPlayerStatsId(optStats.get().getId());
-        return points != null ? points : 0;
+        return statsRepository.findByPlayerName(playerName)
+                .map(stats -> playerAchievementRepository.getTotalPointsByPlayerStatsId(stats.getId()))
+                .orElse(0);
     }
 
-    
-    @Transactional(readOnly = true)
-    public List<PlayerAchievement> getRecentUnlocks() {
-        return playerAchievementRepository.findTop20ByOrderByUnlockedAtDesc();
-    }
-
-    
     @Transactional(readOnly = true)
     public AchievementSummary getPlayerSummary(String playerName) {
-        Optional<PlayerStatistics> optStats = statsRepository.findByPlayerName(playerName);
-        if (optStats.isEmpty()) {
-            return new AchievementSummary(playerName, 0, 0, 0, Collections.emptyList());
-        }
-
-        PlayerStatistics stats = optStats.get();
-        long totalAchievements = achievementRepository.count();
-        long unlockedCount = playerAchievementRepository.countByPlayerStatsId(stats.getId());
-        int totalPoints = getPlayerTotalPoints(playerName);
-
-        List<PlayerAchievement> recentUnlocks = playerAchievementRepository
-            .findByPlayerStatsIdOrderByUnlockedAtDesc(stats.getId());
-        
-        List<AchievementInfo> recentInfos = recentUnlocks.stream()
-            .limit(5)
-            .map(pa -> new AchievementInfo(
-                pa.getAchievement().getCode(),
-                pa.getAchievement().getName(),
-                pa.getAchievement().getIcon(),
-                pa.getUnlockedAt()
-            ))
-            .toList();
-
+        List<UnlockedAchievement> unlocked = getPlayerAchievements(playerName);
         return new AchievementSummary(
-            playerName,
-            (int) unlockedCount,
-            (int) totalAchievements,
-            totalPoints,
-            recentInfos
-        );
+                playerName,
+                unlocked.size(),
+                (int) achievementRepository.count(),
+                unlocked.stream().mapToInt(unlock -> unlock.achievement().getPoints()).sum(),
+                unlocked.stream().limit(5).map(AchievementInfo::new).toList());
     }
 
-    
+    public record UnlockedAchievement(String playerName, Achievement achievement, LocalDateTime unlockedAt) {
+
+        UnlockedAchievement(PlayerAchievement unlock) {
+            this(unlock.getPlayerStats().getPlayerName(), unlock.getAchievement(), unlock.getUnlockedAt());
+        }
+    }
 
     public record AchievementProgress(
-        Achievement achievement,
-        boolean isUnlocked,
-        int currentProgress,
-        int requiredProgress,
-        int progressPercentage
-    ) {}
+            Achievement achievement,
+            boolean isUnlocked,
+            int currentProgress,
+            int requiredProgress,
+            int progressPercentage) {
+
+        static AchievementProgress of(Achievement achievement, boolean unlocked, PlayerStatistics stats) {
+            int current = achievement.progressOf(stats);
+            int required = achievement.getRequirementValue();
+            int percentage = unlocked || required <= 0 ? 100 : (int) Math.min(100, 100L * current / required);
+            return new AchievementProgress(achievement, unlocked, current, required, percentage);
+        }
+    }
 
     public record AchievementSummary(
-        String playerName,
-        int unlockedCount,
-        int totalAchievements,
-        int totalPoints,
-        List<AchievementInfo> recentUnlocks
-    ) {}
+            String playerName,
+            int unlockedCount,
+            int totalAchievements,
+            int totalPoints,
+            List<AchievementInfo> recentUnlocks) {
+    }
 
-    public record AchievementInfo(
-        String code,
-        String name,
-        String icon,
-        java.time.LocalDateTime unlockedAt
-    ) {}
+    public record AchievementInfo(String code, String name, String icon, LocalDateTime unlockedAt) {
+
+        AchievementInfo(UnlockedAchievement unlock) {
+            this(
+                    unlock.achievement().getCode(),
+                    unlock.achievement().getName(),
+                    unlock.achievement().getIcon(),
+                    unlock.unlockedAt());
+        }
+    }
 }

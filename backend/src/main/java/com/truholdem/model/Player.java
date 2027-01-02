@@ -1,8 +1,5 @@
 package com.truholdem.model;
 
-import com.fasterxml.jackson.annotation.JsonBackReference;
-import com.fasterxml.jackson.annotation.JsonIgnore;
-import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.persistence.*;
 import org.springframework.data.domain.Persistable;
 
@@ -18,7 +15,6 @@ public class Player implements Persistable<UUID> {
     private UUID id;
 
     @Version
-    @JsonIgnore
     private Long version;
 
     private String name;
@@ -31,28 +27,24 @@ public class Player implements Persistable<UUID> {
     private int chips;
     private int betAmount;          
     private int totalBetInRound;    
-    @JsonProperty("folded")
     private boolean isFolded;
 
-    @JsonProperty("isBot")
     private boolean isBot;
 
     private boolean hasActed;
 
-    @JsonProperty("isAllIn")
     private boolean isAllIn;
     private int seatPosition;
 
     /**
      * Link to the authenticated user who owns this player.
-     * Null for bot players.
+     * Null for bots and guests.
      */
     @Column(name = "user_id")
     private UUID userId;
 
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "game_id")
-    @JsonBackReference
     private Game game;
 
     public Player(String name, int startingChips, boolean isBot) {
@@ -98,6 +90,13 @@ public class Player implements Persistable<UUID> {
 
     public void addWinnings(int amount) {
         this.chips += amount;
+    }
+
+    /** Takes back a bet that nobody called. */
+    public void takeBack(int amount) {
+        chips += amount;
+        totalBetInRound -= amount;
+        betAmount = Math.max(0, betAmount - amount);
     }
 
     public void fold() {
@@ -149,7 +148,6 @@ public class Player implements Persistable<UUID> {
         this.name = name;
     }
 
-    @JsonProperty("folded")
     public boolean isFolded() {
         return isFolded;
     }
@@ -182,7 +180,6 @@ public class Player implements Persistable<UUID> {
         this.chips = chips;
     }
 
-    @JsonProperty("isBot")
     public boolean isBot() {
         return isBot;
     }
@@ -199,7 +196,6 @@ public class Player implements Persistable<UUID> {
         this.hasActed = hasActed;
     }
 
-    @JsonProperty("isAllIn")
     public boolean isAllIn() {
         return isAllIn;
     }
@@ -232,6 +228,11 @@ public class Player implements Persistable<UUID> {
         this.userId = userId;
     }
 
+    /** A human seat in a game that was started without logging in. */
+    public boolean isGuest() {
+        return !isBot && userId == null;
+    }
+
     /**
      * Checks if this player is owned by the specified user.
      * Bot players are not owned by any user.
@@ -255,7 +256,6 @@ public class Player implements Persistable<UUID> {
     }
 
     @Override
-    @JsonIgnore
     public boolean isNew() {
         return version == null;
     }

@@ -49,9 +49,12 @@ public class Achievement {
 
     
     public boolean checkRequirement(PlayerStatistics stats) {
-        if (stats == null || requirementType == null) return false;
+        return stats != null && requirementType != null && progressOf(stats) >= requirementValue;
+    }
 
-        int currentValue = switch (requirementType) {
+    /** How far these statistics are on the way to {@link #getRequirementValue()}. */
+    public int progressOf(PlayerStatistics stats) {
+        return switch (requirementType) {
             case "HANDS_WON" -> stats.getHandsWon();
             case "HANDS_PLAYED" -> stats.getHandsPlayed();
             case "BIGGEST_POT" -> stats.getBiggestPotWon();
@@ -59,13 +62,10 @@ public class Achievement {
             case "ALL_INS_WON" -> stats.getAllInsWon();
             case "SHOWDOWNS_WON" -> stats.getShowdownsWon();
             case "TOTAL_SESSIONS" -> stats.getTotalSessions();
-            default -> 0;
+            case null, default -> 0;
         };
-
-        return currentValue >= requirementValue;
     }
 
-    
     public UUID getId() { return id; }
     public void setId(UUID id) { this.id = id; }
 

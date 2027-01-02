@@ -2,7 +2,6 @@ package com.truholdem.controller;
 
 import com.truholdem.config.api.ApiV1Config;
 import com.truholdem.model.Achievement;
-import com.truholdem.model.PlayerAchievement;
 import com.truholdem.service.AchievementService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -69,7 +68,7 @@ public class AchievementController {
         description = "Retrieve all achievements that a player has earned"
     )
     @ApiResponse(responseCode = "200", description = "Player achievements retrieved successfully")
-    public ResponseEntity<List<PlayerAchievement>> getPlayerAchievements(
+    public ResponseEntity<List<AchievementService.UnlockedAchievement>> getPlayerAchievements(
             @Parameter(description = "Player username") @PathVariable String playerName) {
         return ResponseEntity.ok(achievementService.getPlayerAchievements(playerName));
     }
@@ -120,7 +119,7 @@ public class AchievementController {
         description = "Retrieve achievements that were recently unlocked by any player"
     )
     @ApiResponse(responseCode = "200", description = "Recent achievements retrieved successfully")
-    public ResponseEntity<List<PlayerAchievement>> getRecentUnlocks() {
+    public ResponseEntity<List<AchievementService.UnlockedAchievement>> getRecentUnlocks() {
         return ResponseEntity.ok(achievementService.getRecentUnlocks());
     }
 

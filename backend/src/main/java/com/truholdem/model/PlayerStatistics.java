@@ -1,5 +1,6 @@
 package com.truholdem.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.persistence.*;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -8,10 +9,7 @@ import java.util.UUID;
 
 
 @Entity
-@Table(name = "player_statistics", indexes = {
-    @Index(name = "idx_player_stats_user", columnList = "userId"),
-    @Index(name = "idx_player_stats_name", columnList = "playerName")
-})
+@Table(name = "player_statistics")
 public class PlayerStatistics {
 
     @Id
@@ -19,10 +17,11 @@ public class PlayerStatistics {
     private UUID id;
 
     
+    @JsonIgnore
     @Column(unique = true)
     private UUID userId;
 
-    @Column(nullable = false)
+    @Column(nullable = false, unique = true)
     private String playerName;
 
     
@@ -189,30 +188,29 @@ public class PlayerStatistics {
         }
     }
 
-    public void recordWin(int potAmount) {
-        handsWon++;
-        totalWinnings = totalWinnings.add(BigDecimal.valueOf(potAmount));
-        
-        if (potAmount > biggestPotWon) {
-            biggestPotWon = potAmount;
+    /**
+     * @param won      what the player got from the pots
+     * @param invested what the player put into the pots
+     */
+    public void recordResult(int won, int invested) {
+        int profit = won - invested;
+        if (profit > 0) {
+            totalWinnings = totalWinnings.add(BigDecimal.valueOf(profit));
+        } else {
+            totalLosses = totalLosses.add(BigDecimal.valueOf(-profit));
         }
 
-        
-        currentWinStreak++;
-        currentLoseStreak = 0;
-        if (currentWinStreak > longestWinStreak) {
-            longestWinStreak = currentWinStreak;
-        }
-    }
-
-    public void recordLoss(int amountLost) {
-        totalLosses = totalLosses.add(BigDecimal.valueOf(amountLost));
-
-        
-        currentLoseStreak++;
-        currentWinStreak = 0;
-        if (currentLoseStreak > longestLoseStreak) {
-            longestLoseStreak = currentLoseStreak;
+        if (won > 0) {
+            handsWon++;
+            biggestPotWon = Math.max(biggestPotWon, won);
+            currentWinStreak++;
+            currentLoseStreak = 0;
+            longestWinStreak = Math.max(longestWinStreak, currentWinStreak);
+        } else if (invested > 0) {
+            // Folding for free is neither a win nor a loss
+            currentLoseStreak++;
+            currentWinStreak = 0;
+            longestLoseStreak = Math.max(longestLoseStreak, currentLoseStreak);
         }
     }
 

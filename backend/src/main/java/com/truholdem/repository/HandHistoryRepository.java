@@ -1,46 +1,52 @@
 package com.truholdem.repository;
 
-import com.truholdem.model.HandHistory;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import org.springframework.data.domain.Limit;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
-import org.springframework.data.repository.query.Param;
-import org.springframework.stereotype.Repository;
 
-import java.time.LocalDateTime;
-import java.util.List;
-import java.util.UUID;
+import com.truholdem.model.HandHistory;
 
-@Repository
+/**
+ * Everything that is shown to users must leave out unfinished hands.
+ */
 public interface HandHistoryRepository extends JpaRepository<HandHistory, UUID> {
 
-    
-    List<HandHistory> findByGameIdOrderByHandNumberDesc(UUID gameId);
+    /** The record of the hand that is being played. */
+    Optional<HandHistory> findFirstByGameIdAndFinishedFalseOrderByHandNumberDesc(UUID gameId);
 
-    
-    Page<HandHistory> findByGameId(UUID gameId, Pageable pageable);
+    Optional<HandHistory> findByIdAndFinishedTrue(UUID id);
 
-    
-    @Query("SELECT h FROM HandHistory h JOIN h.players p WHERE p.playerId = :playerId ORDER BY h.playedAt DESC")
-    List<HandHistory> findByPlayerId(@Param("playerId") UUID playerId);
+    List<HandHistory> findByGameIdAndFinishedTrueOrderByHandNumberDesc(UUID gameId);
 
-    
-    @Query("SELECT h FROM HandHistory h WHERE h.winnerName = :playerName ORDER BY h.playedAt DESC")
-    List<HandHistory> findByWinnerName(@Param("playerName") String playerName);
+    Page<HandHistory> findByGameIdAndFinishedTrue(UUID gameId, Pageable pageable);
 
-    
-    List<HandHistory> findTop50ByOrderByPlayedAtDesc();
+    long countByGameIdAndFinishedTrue(UUID gameId);
 
-    
-    List<HandHistory> findByPlayedAtBetween(LocalDateTime start, LocalDateTime end);
+    @Query("""
+            SELECT h FROM HandHistory h
+            WHERE h.finished = true
+              AND EXISTS (SELECT 1 FROM h.players p WHERE p.playerId = :playerId)
+            ORDER BY h.playedAt DESC""")
+    List<HandHistory> findByPlayerId(UUID playerId, Limit limit);
 
-    
-    long countByGameId(UUID gameId);
+    @Query("""
+            SELECT h FROM HandHistory h
+            WHERE h.finished = true
+              AND EXISTS (SELECT 1 FROM h.players p WHERE p.userId = :userId)
+            ORDER BY h.playedAt DESC""")
+    List<HandHistory> findByUserId(UUID userId, Limit limit);
 
-    
-    List<HandHistory> findTop10ByOrderByFinalPotDesc();
+    List<HandHistory> findByWinnerNameAndFinishedTrueOrderByPlayedAtDesc(String winnerName, Limit limit);
 
-    
-    void deleteByGameId(UUID gameId);
+    List<HandHistory> findByFinishedTrueOrderByPlayedAtDesc(Limit limit);
+
+    List<HandHistory> findByFinishedTrueOrderByFinalPotDesc(Limit limit);
+
+    void deleteByGameIdAndFinishedTrue(UUID gameId);
 }

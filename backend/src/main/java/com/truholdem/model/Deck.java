@@ -1,48 +1,38 @@
 package com.truholdem.model;
 
+import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedList;
 import java.util.List;
 
+/**
+ * A shuffled deck of 52 cards.
+ */
 public class Deck {
-    private final List<Card> cards = new LinkedList<>();
+
+    // A predictable generator would let a player compute the other hands from the visible cards
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    private final List<Card> cards = new ArrayList<>(52);
 
     public Deck() {
-        resetDeck();
-    }
-
-    // A pakli újrainicializálása és keverése
-    public void resetDeck() {
-        cards.clear();
         for (Suit suit : Suit.values()) {
             for (Value value : Value.values()) {
                 cards.add(new Card(suit, value));
             }
         }
-        shuffle(); // Keverés reset után
+        shuffle();
     }
 
-    // Egy kártya húzása a pakliból
+    public void shuffle() {
+        Collections.shuffle(cards, RANDOM);
+    }
+
     public Card drawCard() {
         if (cards.isEmpty()) {
-            resetDeck(); // Új pakli inicializálása és keverése, ha az aktuális pakli üres
+            throw new IllegalStateException("The deck is empty");
         }
-        return cards.remove(0);
-    }
-
-    // A pakliban maradt kártyák számának lekérdezése
-    public int cardsLeft() {
-        return cards.size();
-    }
-
-    // A pakli tartalmának kiíratása (fejlesztési célokra)
-    public void printDeck() {
-        cards.forEach(card -> System.out.println(card.toString()));
-    }
-
-    // A pakli keverése anélkül, hogy újrainicializálnánk
-    public void shuffle() {
-        Collections.shuffle(cards);
+        return cards.removeFirst();
     }
 
     public List<Card> getCards() {

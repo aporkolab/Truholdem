@@ -1,116 +1,68 @@
 package com.truholdem.dto;
 
-import com.truholdem.model.Card;
+import static java.util.stream.Collectors.joining;
+
 import java.util.List;
 import java.util.UUID;
 
+import com.truholdem.model.Card;
 
+/**
+ * Who won how much at the showdown, and the hands in the order in which they were shown.
+ */
 public class ShowdownResult {
 
-    private List<WinnerInfo> winners;
-    private int totalPot;
-    private String message;
+    private final List<WinnerInfo> winners;
+    private final List<ShownHand> shownHands;
+    private final int totalPot;
+    private final String message;
 
-    public ShowdownResult() {
+    public ShowdownResult(List<WinnerInfo> winners, List<ShownHand> shownHands, int totalPot) {
+        this.winners = winners;
+        this.shownHands = shownHands;
+        this.totalPot = totalPot;
+        this.message = describe(winners);
     }
 
-    public ShowdownResult(List<WinnerInfo> winners, int totalPot, String message) {
-        this.winners = winners;
-        this.totalPot = totalPot;
-        this.message = message;
+    private static String describe(List<WinnerInfo> winners) {
+        if (winners.size() == 1) {
+            WinnerInfo winner = winners.getFirst();
+            return "%s wins %d with %s".formatted(
+                    winner.playerName(), winner.amountWon(), winner.handDescription());
+        }
+        return winners.stream()
+                .map(winner -> "%s wins %d".formatted(winner.playerName(), winner.amountWon()))
+                .collect(joining(", "));
     }
 
     public List<WinnerInfo> getWinners() {
         return winners;
     }
 
-    public void setWinners(List<WinnerInfo> winners) {
-        this.winners = winners;
+    public List<ShownHand> getShownHands() {
+        return shownHands;
     }
 
     public int getTotalPot() {
         return totalPot;
     }
 
-    public void setTotalPot(int totalPot) {
-        this.totalPot = totalPot;
-    }
-
     public String getMessage() {
         return message;
     }
 
-    public void setMessage(String message) {
-        this.message = message;
+    public record WinnerInfo(
+            UUID playerId,
+            String playerName,
+            int amountWon,
+            String handDescription,
+            List<Card> holeCards) {
     }
 
-    
-    public static class WinnerInfo {
-        private UUID playerId;
-        private String playerName;
-        private int amountWon;
-        private String handDescription;
-        private List<Card> holeCards;
-        private List<Card> bestFiveCards;
-
-        public WinnerInfo() {
-        }
-
-        public WinnerInfo(UUID playerId, String playerName, int amountWon, 
-                         String handDescription, List<Card> holeCards) {
-            this.playerId = playerId;
-            this.playerName = playerName;
-            this.amountWon = amountWon;
-            this.handDescription = handDescription;
-            this.holeCards = holeCards;
-        }
-
-        public UUID getPlayerId() {
-            return playerId;
-        }
-
-        public void setPlayerId(UUID playerId) {
-            this.playerId = playerId;
-        }
-
-        public String getPlayerName() {
-            return playerName;
-        }
-
-        public void setPlayerName(String playerName) {
-            this.playerName = playerName;
-        }
-
-        public int getAmountWon() {
-            return amountWon;
-        }
-
-        public void setAmountWon(int amountWon) {
-            this.amountWon = amountWon;
-        }
-
-        public String getHandDescription() {
-            return handDescription;
-        }
-
-        public void setHandDescription(String handDescription) {
-            this.handDescription = handDescription;
-        }
-
-        public List<Card> getHoleCards() {
-            return holeCards;
-        }
-
-        public void setHoleCards(List<Card> holeCards) {
-            this.holeCards = holeCards;
-        }
-
-        public List<Card> getBestFiveCards() {
-            return bestFiveCards;
-        }
-
-        public void setBestFiveCards(List<Card> bestFiveCards) {
-            this.bestFiveCards = bestFiveCards;
-        }
+    public record ShownHand(
+            UUID playerId,
+            String playerName,
+            List<Card> holeCards,
+            String handDescription) {
     }
 }

@@ -1,12 +1,19 @@
 package com.truholdem.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.persistence.*;
+import org.hibernate.annotations.ColumnDefault;
+
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
-
+/**
+ * What happened in one hand. It is written while the hand is played, so an unfinished record holds
+ * the cards of players who are still betting: never show it to anybody.
+ */
 @Entity
 @Table(name = "hand_histories", indexes = {
     @Index(name = "idx_hand_history_game", columnList = "gameId"),
@@ -37,9 +44,14 @@ public class HandHistory {
     private String winningHandDescription;
     private int finalPot;
 
+    @ColumnDefault("true")
+    @Column(nullable = false)
+    private boolean finished = true;
+
     
     @ElementCollection
     @CollectionTable(name = "hand_history_players", joinColumns = @JoinColumn(name = "hand_history_id"))
+    @OrderBy("seatPosition")
     private List<HandHistoryPlayer> players = new ArrayList<>();
 
     
@@ -65,42 +77,63 @@ public class HandHistory {
         this.bigBlind = game.getBigBlind();
         this.dealerPosition = game.getDealerPosition();
 
-        
+        this.finished = false;
         for (Player player : game.getPlayers()) {
             this.players.add(new HandHistoryPlayer(player));
         }
+        game.getSmallBlindPlayer().ifPresent(player -> recordBlind(player, ActionRecord.SMALL_BLIND));
+        game.getBigBlindPlayer().ifPresent(player -> recordBlind(player, ActionRecord.BIG_BLIND));
     }
 
     
+    /**
+     * @param amount the chips the player paid with this action
+     */
     public void recordAction(Player player, PlayerAction action, int amount, GamePhase phase) {
-        ActionRecord record = new ActionRecord(
-            player.getId(),
-            player.getName(),
-            action.name(),
-            amount,
-            phase.name(),
-            LocalDateTime.now()
-        );
-        this.actions.add(record);
+        addAction(player, action.name(), amount, phase);
     }
 
-    public void recordCommunityCards(List<Card> cards) {
-        for (Card card : cards) {
-            if (this.board.stream().noneMatch(c -> 
-                c.suit().equals(card.getSuit().name()) && 
-                c.value().equals(card.getValue().name()))) {
-                this.board.add(new CardRecord(card.getSuit().name(), card.getValue().name()));
-            }
+    private void recordBlind(Player player, String blind) {
+        if (player.getBetAmount() > 0) {
+            addAction(player, blind, player.getBetAmount(), GamePhase.PRE_FLOP);
         }
     }
 
-    public void recordResult(String winner, String handDesc, int pot) {
-        this.winnerName = winner;
-        this.winningHandDescription = handDesc;
-        this.finalPot = pot;
+    private void addAction(Player player, String action, int amount, GamePhase phase) {
+        actions.add(new ActionRecord(
+                player.getId(), player.getName(), action, amount, phase.name(), LocalDateTime.now()));
     }
 
-    
+    /**
+     * Closes the record.
+     *
+     * @param winnings what each winner got from the pots, by player id
+     */
+    public void finish(Game game, Map<UUID, Integer> winnings) {
+        winnerName = game.getWinnerName();
+        winningHandDescription = game.getWinningHandDescription();
+        finalPot = winnings.values().stream().mapToInt(Integer::intValue).sum();
+        game.getCommunityCards().forEach(card ->
+                board.add(new CardRecord(card.getSuit().name(), card.getValue().name())));
+        for (HandHistoryPlayer player : players) {
+            game.findPlayer(player.getPlayerId()).ifPresent(seat -> {
+                player.setChipsInvested(seat.getTotalBetInRound());
+                player.setChipsWon(winnings.getOrDefault(seat.getId(), 0));
+            });
+        }
+        finished = true;
+    }
+
+    public List<ActionRecord> actionsOf(UUID playerId) {
+        return actions.stream().filter(action -> playerId.equals(action.playerId())).toList();
+    }
+
+    /** Whether at least two players were left at the end and had to show their cards. */
+    public boolean endedInShowdown() {
+        long folded = actions.stream().filter(action -> PlayerAction.FOLD.name().equals(action.action())).count();
+        return players.size() - folded > 1;
+    }
+
     public UUID getId() { return id; }
     public void setId(UUID id) { this.id = id; }
 
@@ -131,6 +164,9 @@ public class HandHistory {
     public int getFinalPot() { return finalPot; }
     public void setFinalPot(int finalPot) { this.finalPot = finalPot; }
 
+    public boolean isFinished() { return finished; }
+    public void setFinished(boolean finished) { this.finished = finished; }
+
     public List<HandHistoryPlayer> getPlayers() { return players; }
     public void setPlayers(List<HandHistoryPlayer> players) { this.players = players; }
 
@@ -152,13 +188,20 @@ public class HandHistory {
         private String holeCard1Value;
         private String holeCard2Suit;
         private String holeCard2Value;
+        /** The user who played this seat; null for bots and guests. */
+        @JsonIgnore
+        private UUID userId;
+        /** Null in hands from before these were recorded. */
+        private Integer chipsInvested;
+        private Integer chipsWon;
 
         public HandHistoryPlayer() {}
 
         public HandHistoryPlayer(Player player) {
             this.playerId = player.getId();
             this.playerName = player.getName();
-            this.startingChips = player.getChips() + player.getBetAmount(); 
+            this.userId = player.getUserId();
+            this.startingChips = player.getChips() + player.getBetAmount();
             this.seatPosition = player.getSeatPosition();
             
             if (player.getHand() != null && player.getHand().size() >= 2) {
@@ -180,6 +223,9 @@ public class HandHistory {
         public String getHoleCard1Value() { return holeCard1Value; }
         public String getHoleCard2Suit() { return holeCard2Suit; }
         public String getHoleCard2Value() { return holeCard2Value; }
+        public UUID getUserId() { return userId; }
+        public Integer getChipsInvested() { return chipsInvested; }
+        public Integer getChipsWon() { return chipsWon; }
 
         
         public void setPlayerId(UUID playerId) { this.playerId = playerId; }
@@ -190,6 +236,9 @@ public class HandHistory {
         public void setHoleCard1Value(String holeCard1Value) { this.holeCard1Value = holeCard1Value; }
         public void setHoleCard2Suit(String holeCard2Suit) { this.holeCard2Suit = holeCard2Suit; }
         public void setHoleCard2Value(String holeCard2Value) { this.holeCard2Value = holeCard2Value; }
+        public void setUserId(UUID userId) { this.userId = userId; }
+        public void setChipsInvested(Integer chipsInvested) { this.chipsInvested = chipsInvested; }
+        public void setChipsWon(Integer chipsWon) { this.chipsWon = chipsWon; }
     }
 
     @Embeddable
@@ -201,8 +250,16 @@ public class HandHistory {
         String phase,
         LocalDateTime timestamp
     ) {
+        public static final String SMALL_BLIND = "SMALL_BLIND";
+        public static final String BIG_BLIND = "BIG_BLIND";
+
         public ActionRecord() {
             this(null, null, null, 0, null, null);
+        }
+
+        /** Whether this is a forced bet and not something the player decided. */
+        public boolean isBlind() {
+            return SMALL_BLIND.equals(action) || BIG_BLIND.equals(action);
         }
     }
 
