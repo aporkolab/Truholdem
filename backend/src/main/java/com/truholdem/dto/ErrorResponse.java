@@ -1,70 +1,27 @@
 package com.truholdem.dto;
 
-import java.time.LocalDateTime;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import io.swagger.v3.oas.annotations.media.Schema;
 
-public class ErrorResponse {
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
 
-    private LocalDateTime timestamp;
-    private int status;
-    private String error;
-    private String message;
-    private String path;
+/**
+ * The body of every error this API returns.
+ */
+@JsonInclude(JsonInclude.Include.NON_EMPTY)
+public record ErrorResponse(
+        Instant timestamp,
+        @Schema(example = "409") int status,
+        @Schema(example = "Conflict") String error,
+        @Schema(example = "It is not your turn") String message,
+        @Schema(example = "/api/v1/poker/game/start") String path,
+        @Schema(description = "Identifies the request in the server log") String correlationId,
+        @Schema(description = "Machine readable reason of a game rule violation") String errorCode,
+        @Schema(description = "Details of a game rule violation") Map<String, Object> context,
+        @Schema(description = "The invalid fields of the request") List<FieldError> fieldErrors) {
 
-    public ErrorResponse(int status, String error, String message, String path) {
-        this.timestamp = LocalDateTime.now();
-        this.status = status;
-        this.error = error;
-        this.message = message;
-        this.path = path;
-    }
-
-    // Simplified constructor for backward compatibility
-    public ErrorResponse(String error, String message) {
-        this.timestamp = LocalDateTime.now();
-        this.status = 0;
-        this.error = error;
-        this.message = message;
-        this.path = "";
-    }
-
-    // Getters and Setters
-    public LocalDateTime getTimestamp() {
-        return timestamp;
-    }
-
-    public void setTimestamp(LocalDateTime timestamp) {
-        this.timestamp = timestamp;
-    }
-
-    public int getStatus() {
-        return status;
-    }
-
-    public void setStatus(int status) {
-        this.status = status;
-    }
-
-    public String getError() {
-        return error;
-    }
-
-    public void setError(String error) {
-        this.error = error;
-    }
-
-    public String getMessage() {
-        return message;
-    }
-
-    public void setMessage(String message) {
-        this.message = message;
-    }
-
-    public String getPath() {
-        return path;
-    }
-
-    public void setPath(String path) {
-        this.path = path;
+    public record FieldError(String field, String message) {
     }
 }
